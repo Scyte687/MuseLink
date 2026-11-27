@@ -46,10 +46,18 @@
         "installMode": "currentUser",
         "installerHooks": "windows/installer-hooks.nsh",
         "languages": [
-          "SimpChinese",
-          "English",
-          "Japanese"
+          "Spanish",
+          "English"
         ]
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }
