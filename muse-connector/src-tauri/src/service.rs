@@ -554,7 +554,7 @@ impl ServiceController {
     }
     async fn supervise(&self) {
         self.supervise_with(|port| async move {
-            if !probe_owned_api(port, &self.api.token()).await {
+            if !probe_owned_api_patient(port, &self.api.token()).await {
                 return None;
             }
             Some(if self.profile.is_development() {
@@ -585,7 +585,7 @@ impl ServiceController {
             }
             if !self.connection_configured()
                 || self.setup_error.read().unwrap().is_some()
-                || runtime.retries >= 5
+                || runtime.retries >= 100
             {
                 return;
             }
@@ -688,7 +688,7 @@ impl ServiceController {
             }));
             runtime.shutdown = Some(tx);
         }
-        if !probe_owned_api(runtime.actual_port, &self.api.token()).await {
+        if !probe_owned_api_patient(runtime.actual_port, &self.api.token()).await {
             self.stop_api(runtime).await;
             self.publish(
                 Health::Down,
@@ -1144,7 +1144,7 @@ fn initialization_files_absent(profile: &RuntimeProfile) -> bool {
 }
 
 async fn probe_owned_api(port: u16, token: &str) -> bool {
-    tokio::time::timeout(Duration::from_secs(3),async{
+    tokio::time::timeout(Duration::from_secs(8),async{
         let mut connection=tokio::net::TcpStream::connect(("127.0.0.1",port)).await?;
         connection.write_all(format!("GET /api/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
         let mut bytes=Vec::new();connection.take(16384).read_to_end(&mut bytes).await?;
@@ -1153,6 +1153,22 @@ async fn probe_owned_api(port: u16, token: &str) -> bool {
         let valid=serde_json::from_str::<Value>(body).ok().is_some_and(|v|v["ok"]==true&&v["version"]=="0.3");
         Ok::<bool,std::io::Error>(response.starts_with("HTTP/1.1 200")&&valid)
     }).await.ok().and_then(Result::ok).unwrap_or(false)
+}
+
+/// A single slow health response must not condemn a healthy API: the
+/// supervisor restarts the whole service (API + tunnel) when a probe
+/// fails, so require several consecutive failures before believing it.
+/// Added by the MuseLink fork (stability patch, 2026-11-27).
+async fn probe_owned_api_patient(port: u16, token: &str) -> bool {
+    for attempt in 0..3 {
+        if probe_owned_api(port, token).await {
+            return true;
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
