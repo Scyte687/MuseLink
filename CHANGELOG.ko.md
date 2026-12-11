@@ -1,0 +1,376 @@
+# 변경 로그
+
+[简体中文](CHANGELOG.md) · [English](CHANGELOG.en.md) · [日本語](CHANGELOG.ja.md) · [한국어](CHANGELOG.ko.md) · [README로 돌아가기](README.ko.md)
+
+이 변경 로그는 MuseLink의 기능 업데이트, 보안 강화 및 버그 수정을 기록하며, 저장소 푸시 및 릴리스와 함께 동기화됩니다.
+
+## [Unreleased]
+
+## [v0.6.3] - 2026-12-10
+
+### 추가됨
+- **다중 Muse 토큰 동시 시간 제한 자동 승인, 다중 선택 부여·회수 및 실행 중 명령 실시간 제어 지원**([#52](https://github.com/Aenvo/MuseLink/issues/52)): 데스크톱 앱과 원격 승인 콘솔(`/approval`) 모두에서 여러 Muse 토큰이 각자 독립적인 시간 제한 자동 승인을 동시에 유지할 수 있습니다(단일 토큰 환경은 기존 간결한 토글을 유지하고, 다중 토큰 환경에서는 2단계 샌드박스 일괄 다중 선택 부여 및 추가 부여를 지원하며 3단계 전체 허용은 토큰별 개별 활성화 유지). 데스크톱 상단 배너는 단계별로 그룹 표시되고 클릭 시 해당 설정으로 바로 이동하며, 활성 항목의 실행 중 표시 위에 마우스를 올리면 팝오버에서 전체 명령 복사·작업 디렉터리·경과 시간 확인 및 개별/토큰 전체 실행 중 명령 중단이 가능하고, 회수 시 통합 다중 선택 모달에서 선택 회수 또는 전체 회수 확인과 함께 실행 중인 작업 중단 및 4시간 세션 초기화를 제어할 수 있습니다.
+  - `core/exec_runtime.rs`, `service.rs`, `lib.rs`, `core/remote_approval_api.rs`에 원자적 일괄 부여(`grant_timed_auto_approve_batch`), 선택 회수(`RevokeTimedOutcome`을 반환하는 `revoke_timed_grants`), 실행 중 명령 중단 명령(`abort_exec_job`, `abort_running_exec_jobs`)을 추가하고 `TimedGrantView`에 `running_jobs`·`running_preview`·`running_job_items`·`active_sessions`와 데스크톱 작업 상태 알림을 확장했습니다. 전체 회수 시 자동 승인이 없는 다른 토큰의 수동 실행 작업을 잘못 중단하지 않도록 수정했으며, 갱신(`replaced_grant`)·자연 만료(`timed_grant_expired`)·권한 변경 회수 감사 로그를 보완했습니다.
+  - `src/components/revoke-timed-grants-dialog.tsx`, `src/components/running-jobs-popover.tsx`, `src/components/ui/popover.tsx`를 추가하고 `timed-grant-dialog.tsx`, `roots.tsx`, `App.tsx`, `tray.rs`, `remote_approval_assets/{index.html,app.js,app.css}` 및 4개 언어 문구를 동기화했습니다.
+- **2단계 샌드박스 시간 제한 자동 승인에 최대 7일 직접 입력 추가 및 메모리 전용 경계 유지**([#52](https://github.com/Aenvo/MuseLink/issues/52)): 「직접 입력(시간)」 뒤에 2단계 전용 「직접 입력(일, 1–7일)」을 추가했으며 24시간 초과 시 5초 카운트다운·일수 숫자 재입력 및 설정된 원격 PIN 검증을 필수로 적용합니다. 3단계 전체 허용은 최대 24시간 상한을 유지하고 모든 권한은 계속 메모리 전용(재시작·업데이트·연결 일시 중지·토큰 비활성화 시 즉시 초기화)으로 유지되며, 단조 시계+시스템 시계 이중 만료 검증과 자동 만료 감시기로 절전 연장 및 `00:00:00` 잔류 현상을 방지합니다.
+  - `core/exec_runtime.rs`에서 상한을 `MAX_TIMED_GRANT_SANDBOX_SECS`(7일)와 `MAX_TIMED_GRANT_FULL_SECS`(24시간)로 분리하고 `TimedGrantTier::requires_remote_pin`, 이중 시계 만료 검사 및 비동기 만료 감시기를 추가했으며 데스크톱·웹 다일 카운트다운 표시, `SECURITY.md` 및 4개 언어 `README*.md`를 동기화했습니다.
+- **로그 화면 및 내보내기 대화상자에서 단일 Muse별 필터링·개별 내보내기 및 일치 상태 표시 지원**([#52](https://github.com/Aenvo/MuseLink/issues/52)): 「로그」 화면 필터 바와 새로 다듬은 「로그 내보내기」 대화상자 모두에서 특정 Muse의 기록만 골라 개별 내보내기할 수 있습니다(현재 선택한 Muse를 자동 인계해 기본 파일명에 반영하고 CSV에 `token_id` 열을 추가했으며, 형식 선택을 JSONL / CSV 카드와 파일명 미리보기로 개선하고 백그라운드 폴링 깜빡임을 제거해 일치 완료 전 내보내기 버튼을 비활성화). 상세 창에서 Muse와 작업 주체를 분리 표시하며 시간 제한 자동 승인 자연 만료도 읽기 쉽게 표시합니다.
+  - `src/pages/logs.tsx`와 `src/components/log-export-dialog.tsx`에서 `buildLogTokenOptions` 및 `token_id`/`token_name` 필터를 공용화하고 `/internal/timed-grant-expired` 요약·승인 분류, 백그라운드 스냅샷 갱신에 따른 재로딩 깜빡임 수정, 디바운스 일치 완료 상태 표시 및 런타임 로그 조합 안내를 추가했습니다.
+
+## [v0.6.2] - 2026-12-10
+
+### 추가됨
+- **Windows 전체 디스크 권한에서 SMB/UNC 네트워크 공유 폴더 동시 추가 지원**([#46](https://github.com/Aenvo/MuseLink/issues/46)): 이제 「로컬 디스크 관리」와 SMB 네트워크 공유 중 하나만 택하지 않고, 전체 디스크 모드에서 LAN UNC/매핑 드라이브 공유 폴더를 바로 추가·제거할 수 있습니다(폴더 모드에서 전환 시 기존 네트워크 공유만 이어받으며 과거 로컬 폴더는 재활성화하지 않음). 로컬 디스크의 Everything 고속 인덱싱을 유지하면서 네트워크 폴더의 루트별 오프라인 격리(503)와 명령 실행 차단(403)을 그대로 유지합니다.
+  - `core/access.rs`, `core/access_runtime.rs`, `service.rs`의 `AccessPolicy`에 독립 선택 필드 `network_roots`를 추가해 `ScopeMode::Full`에서만 선택한 로컬 디스크와 병합하고, 예약 디스크 별칭(`drive-*`/`root`/`test-disk`) 및 기존 폴더와의 별칭 충돌을 차단했으며, 혼합 전역 검색에서 네트워크 루트를 항상 독립 온디맨드 스캔으로 분리(Everything 가용 시 로컬 가속 유지, 미탑재 시에도 네트워크 검색 기아 방지)하고 `resolve_scoped_subdir`/`list_authorized_subfolders`의 SMB 검사와 공유 루트(`\\server\share`) 검증을 보강했습니다.
+  - `src/components/file-access-panel.tsx`, `src/lib/agent-setup.ts`, `src/lib/use-bridge.ts`에 디스크 모드용 「네트워크 경로 추가」 UI·즉시 자동 저장·양방향 모드 전환 시 UNC 승계를 반영하고 4개 언어 문구와 `README*.md`를 동기화했습니다.
+
+### 수정 및 개선
+- **원격 승인 콘솔 및 요청 처리 수정**([#50](https://github.com/Aenvo/MuseLink/pull/50), [@KammyAugust11](https://github.com/KammyAugust11) 기여): 로그아웃 시 세션을 삭제하지 못하면 성공으로 처리하지 않고 실패를 표시합니다. 중지 직후 다시 시작할 때 폴링이 이중으로 동작하던 문제를 수정했고, 첫 로드가 네트워크 실패하면 자동으로 다시 시도합니다. 알림음은 하나의 `AudioContext`를 재사용하고, 매우 큰 폴더 목록은 메모리 사용량을 줄였으며, 너무 긴 상대 경로는 거부합니다.
+  - `remote_approval_api.rs`에서 `Host: [::1]:포트`를 HTTPS로 잘못 판정하던 문제를 수정하면서 IPv6 대괄호·숫자 포트 및 다중 홉 `X-Forwarded-Proto`를 엄격히 검증하고, 로그아웃 실패 시 `save_failed`를 반환하며 세션 쿠키를 지우지 않습니다. `remote_approval_assets/app.js`에는 `save_failed` 4개 언어 문구, 첫 로드의 지수 백오프 및 `502`/`503`/`504`(및 비 JSON 프록시 오류 페이지) 자동 재시도, 로그아웃 중복 클릭 방지를 추가했습니다. `api.rs`는 목록을 열거하면서 선별하고(메모리는 상한 5000개에 비례), 미인증 속도 제한 테이블의 만료 항목 정리와 `16384`개 fail-closed 상한을 적용하며, 원시 읽기 응답에 `X-Content-Type-Options: nosniff`를 추가했습니다. `path_guard.rs`와 `access_runtime.rs`는 32 KiB를 넘는 상대 경로를 정규화·분할 전에 `invalid path`로 거부합니다.
+- **시작 시 만료된 개별 폴더만 격리해 전체 API가 502로 중단되는 문제 완화**([#46](https://github.com/Aenvo/MuseLink/issues/46)): 저장된 설정에 삭제된 로컬 폴더, 분리된 볼륨, 또는 잘못 입력된 드라이브 루트가 포함되어 있어도 시작 시 해당 항목만 격리하고 나머지 유효한 권한으로 서비스를 계속 제공하며 런타임 로그와 「파일 권한」 페이지에 복구 안내와 원클릭 정리 저장 버튼을 표시합니다. 보호된 민감 경로, 개발 모드 이탈, 구조 오류는 계속 엄격하게 fail-closed로 차단합니다.
+  - `core/access.rs`에 `AccessPolicy::sanitize_loaded`를 추가하고, `core/access_runtime.rs`와 `service.rs`에서 격리 경고를 런타임 로그와 `Snapshot.file_access_warnings`로 노출(경고 존재 시 동일 정책 저장 단락 해제)하며 `file-access-panel.tsx`에 「유효하지 않은 항목 정리 후 저장」 버튼을 추가했습니다.
+- **표시 언어 전환 후 기존 진단 오류 상세 문구가 이전 언어로 남는 문제 수정**: 터널 구성 검증 오류와 파일 권한 격리 경고의 4개 언어 번역 사전 및 양방향 역조회를 보강해 중·영·일·한 전환 시 기존 오류·경고 문구가 즉시 현재 언어로 표시되도록 개선했습니다.
+  - `src/lib/i18n.tsx`에 진단 문구 역조회 맵과 4개 언어 복합 진단 패턴(터널 불가 상세, 권한 복구, 만료 폴더 격리 경고)을 추가하고 `src/lib/messages.ts`에 누락된 `validate_provider` 및 `access.rs` 검증 문구를 보충했습니다.
+- **드라이브 루트 명령 샌드박스 제한의 프로토콜 안내 및 첫 실행 회피 가이드 개선**: 드라이브 및 `/` 루트 직접 실행을 차단하는 샌드박스 보안 경계는 유지하면서 `GET /agent/v1/roots`에 드라이브 루트와 네트워크 루트 목록을 명시하고, 403 오류 문구와 4개 언어 연결 안내에서 바탕화면이나 구체적 하위 폴더 조회 후 재시도하도록 보강했으며, 전체 디스크 모드의 「명령 권한」 카드에 간결한 안내를 추가했습니다.
+  - `core/api.rs`의 `GET /agent/v1/roots`에 하위 호환 필드 `exec_cwd_required_roots`와 `network_roots`를 추가하고, `core/exec_runtime.rs`의 드라이브 루트 403 메시지에 `/agent/v1/locations/desktop` 및 `/agent/v1/list` 안내를 반영했으며 4개 언어 `connectorBrief`와 `src/pages/roots.tsx`를 동기화했습니다.
+
+### 보안
+- **승인 PIN·페어링 코드 확인을 직렬화하고 감사 로그 필드와 시작 시 읽기에 상한 추가**([#51](https://github.com/Aenvo/MuseLink/pull/51), [@KammyAugust11](https://github.com/KammyAugust11) 기여): PIN과 일회용 페어링 코드 확인은 잠금 확인 → 검증 → 실패 횟수 갱신 전체를 일관된 잠금으로 직렬화하여 병렬 요청으로 실패 횟수 상한을 넘어 추측할 수 없게 되었습니다. 감사 항목은 요청 제어 필드(경로와 엔드포인트 4,096자, 짧은 필드 256자, 런타임 메시지 8,192자)를 디스크 기록과 메모리 캐시 저장 전에 잘라내고, 시작 시 이력 읽기에도 바이트 상한을 두어 거대한 값이나 기존 대형 로그 줄로 기록이 지워지거나 메모리가 부풀지 않도록 했습니다.
+  - `remote_approval.rs`에 `verify_pin_if_configured` / `set_pin` / `clear_pin`을 직렬화하는 `pin_verify` 뮤텍스를 추가하고, `redeem_pairing_code` / `create_pairing_code`도 `pending_pairing -> limits` 일관 잠금 순서로 직렬화했습니다(병렬 오답 PIN·페어링 회귀 테스트 포함). `audit.rs`는 `Audit::record` / `runtime_entry` / `runtime_event`에서 단일 패스로 `...[truncated N chars]` 마커와 함께 자르며 `history_tail` 시작 읽기를 16 MiB로 제한했습니다(단위 테스트 포함).
+
+## [v0.6.1] - 2026-12-09
+
+### 추가됨
+- **Windows SMB/UNC 네트워크 공유 폴더 승인 지원(MVP)**([#46](https://github.com/Aenvo/MuseLink/issues/46), [#48](https://github.com/Aenvo/MuseLink/pull/48)): Windows 폴더 모드에서 UNC 경로를 직접 입력하거나 연결된 네트워크 드라이브를 선택(정규 UNC 경로로 자동 변환)해 파일 읽기·쓰기·목록 조회 및 온디맨드 검색을 사용할 수 있습니다. 공유가 오프라인이어도 앱 시작이나 로컬 드라이브에 영향을 주지 않으며, 네트워크 폴더의 명령 실행과 Everything 백그라운드 모니터링은 엄격히 비활성화됩니다.
+  - `core/access.rs`, `core/path_guard.rs`, `core/access_runtime.rs`, `core/api.rs`에 UNC 판별·매핑 드라이브 정규화(`is_network_path` / `normalize_network_root`) 및 시작·타 폴더 편집 시 루트별 오프라인 격리를 구현하고, 오프라인 공유 접근 시 HTTP `503`(`network folder is currently offline or unreachable`)을 반환합니다.
+  - `core/handle/windows.rs`에 상위 공유 루트 권한이 제한된 기업용 SMB를 위한 안전한 열기 폴백과 대소문자 비구분 UNC 최종 경로 대조를 추가하고, SMB `DirectoryId=(0,0)` 충돌을 피하도록 정규 경로 기반 중복 제거를 적용했습니다. `core/exec_runtime.rs`에서 네트워크 루트의 `exec`을 403으로 차단하고, `core/everything.rs`·`core/search.rs`에서 네트워크 루트를 백그라운드 예열·Everything 모니터링·영구 `FindFirstChangeNotificationW` 감시에서 제외하되 로컬 전용 검색은 Everything 가속을 유지합니다.
+  - `lib.rs`에 `resolve_network_folder` 명령을 추가하고 `file-access-panel.tsx`의 Windows 폴더 모드에 **네트워크 경로 추가** 입력과 네트워크 폴더 배지를 반영했으며 4개 언어 문구와 `README*.md` 경계 설명을 동기화했습니다.
+
+### 수정 및 개선
+- **파일 권한 변경 사항 즉시 자동 저장**([#48](https://github.com/Aenvo/MuseLink/pull/48)): 초기 설정을 마친 뒤 「파일 권한」 화면에서 로컬·네트워크 폴더를 추가·제거하거나 지정 폴더 모드로 전환하고 디스크 범위를 조정하면 즉시 저장 및 알림이 표시되어 우측 상단 「권한 저장」 버튼을 잊는 문제를 없앴습니다. 전체 디스크 권한으로 전환할 때는 확인 대화상자를 거쳐 즉시 반영됩니다.
+  - `src/components/file-access-panel.tsx`와 `src/pages/roots.tsx`에서 초기 설정 이후 일반 화면의 수동 「권한 저장」 버튼을 제거하고(초기 가이드 단계의 「확인 후 계속」은 유지), 폴더 추가·제거 시 즉시 `save_file_access`를 저장하며 실패 시 UI 상태를 롤백합니다. 목록이 비게 되는 경우 안내와 「저장된 설정 복원」 버튼을 제공하고, 디스크 다중 선택 드롭다운은 닫힐 때 한 번만 저장해 불필요한 인덱스 재시작을 방지합니다.
+- **Tailscale Funnel 승인 링크 실시간 추출과 시간 초과 진단을 개선하고 설정 단계 2/4에 ACL·연결 방식 전환 바로가기 추가**([#47](https://github.com/Aenvo/MuseLink/issues/47)): `tailscale funnel` 출력을 스트리밍으로 읽어 일회용 브라우저 승인 링크가 나오면 90초 시간 초과를 기다리지 않고 즉시 표시·원클릭으로 열 수 있도록 개선했습니다. 무출력 시간 초과 시 Funnel ACL과 로컬 프록시/VPN 우회 규칙 점검을 안내하며, 설정 단계 2/4에서 바로 연결 방식을 전환할 수 있습니다.
+  - `src-tauri/src/tunnel.rs`의 CLI 실행을 비동기 스트리밍 파이프 읽기(`run_cli_with_options` + `drain_cli_pipe`)로 전환해 Funnel 설정 중 `https://login.tailscale.com/f/...` 승인 링크를 즉시 감지·조기 반환하고, 시간 초과 시 정제된 부분 출력을 유지하며 무출력 시 Access controls 및 프록시 우회 점검 안내를 포함했습니다.
+  - `src-tauri/src/lib.rs`에 `open_tool_setup("tailscale_acls")`와 엄격한 허용 목록 검증이 적용된 `open_tailscale_auth_url`을 추가하고, `setup-guide.tsx`·`connection.tsx` 및 4개 언어 `README*.md`에 원클릭 승인/ACL 버튼, 단계 2/4 연결 방식 전환 바로가기, `tailscale-ipn` 프로세스 우회 안내를 반영했습니다.
+- **샌드박스에서 멀티 프로세스 도구가 차단될 때의 진단 안내와 연결 지침 보강**: 샌드박스 격리 강도를 낮추지 않고, 외부 드라이버나 하위 프로세스 실행 중 접근 거부로 실패한 경우 `"unsandboxed": true` 전환을 안내하는 `sandbox_hint`를 반환하며 4개 언어 연결 안내와 README 자주 묻는 질문에 경계를 명시했습니다.
+  - `core/exec_runtime.rs`의 `ExecJobView`에 선택 필드 `sandbox_hint`를 추가해 샌드박스 작업이 0이 아닌 코드로 종료하고 접근 거부 및 하위 프로세스/드라이버 신호(Playwright `WinError 5` / `EACCES` 등)가 모두 감지될 때만 4개 언어 안내를 포함합니다(일반 단일 프로세스 명령에는 영향 없음).
+  - `src/lib/agent-setup.ts`와 4개 언어 `README*.md` 자주 묻는 질문에 Playwright·Puppeteer·Electron 등 멀티 프로세스 도구는 샌드박스에서 반복 재시도하지 말고 `"unsandboxed": true`로 승인 후 실행하도록 안내를 보강했습니다.
+- **첫 연결 흐름 개선: 진입점 자가 진단 차단 해제, 토큰 연결·이름 동기화 상태 분리, 새 토큰 창 연결 안내 버튼 상시 표시, 첫 설정 완료 시 가이드 자동 숨김 및 Tailscale 동기화 이상 감지 추가**: 로컬 자가 진단의 연결/시간 초과 실패를 비차단 참고 안내로 완화하고 실제 Muse 호출이 확인되면 「도달 확인됨」을 우선 표시합니다. 토큰은 첫 인증 요청 직후 「연결됨 · 이름 미동기화」로 즉시 전환되며, 새 토큰 창에서도 「연결 안내 복사」 버튼을 항상 표시하고 조건 미충족 시 사유를 안내합니다. 첫 설정 완료 후 오른쪽 하단 가이드 버튼이 자동으로 사라지며 「연결」 탭의 버튼 문구도 「가이드 닫기」로 정리했습니다. 또한 Tailscale `Health` 경고를 분석해 조정 서버 동기화 이상을 감지하고 로컬 프록시/VPN 점검 방향을 안내합니다.
+  - `src-tauri/src/lib.rs` 및 `service.rs`에서 `.ts.net` 로컬 자가 진단에 `.no_proxy()`를 적용하고 전송/시간 초과 미확인(`agent_probe_inconclusive`)과 확정적 HTTP/프로토콜 오류를 분리했으며, 실제 Muse 토큰 인증 시 `agent_peer_verified_at` 기록(내부 상태 프로브 제외) 및 첫 호출 즉시 `bridge-snapshot` 푸시를 추가하고 `setup-guide.tsx`, `connection-presentation.ts`, `overview.tsx`, `App.tsx`에 비차단 흐름과 실제 연결 우선 표시를 반영했습니다.
+  - `src/components/agent-connection.tsx`에서 토큰 연결 여부와 Muse 이름 동기화 상태를 분리하고, 토큰 생성/교체 창에서 「연결 안내 복사」 버튼이 숨겨지지 않고 비활성 상태와 선행 조건 안내를 함께 표시하도록 수정했습니다.
+  - `src-tauri/src/tunnel.rs`, `service.rs`, `src/pages/connection.tsx`에서 `tailscale status --json`의 `Health` 경고 배열을 파싱해 조정 서버 동기화 이상(`OutOfSync` / `tailscale_out_of_sync`)을 감지·로깅·안내하고, 4개 언어 `README*.md` 자주 묻는 질문에 로컬 프록시/VPN 점검 항목을 추가했습니다.
+- **Tailscale Serve 프록시 라우팅 점검 안내 및 `exec` 매개변수 설명 보강**: 4개 언어 연결 안내와 README 자주 묻는 질문에 Tailscale Serve 프록시 라우팅 점검 순서를 추가해(샌드박스/프록시 라우팅 오류로 인한 무응답 연결 종료를 기기 오프라인으로 오인하는 문제를 예방) `exec`의 `timeout_sec` 및 `direct` 모드 프로그램 이름 규칙을 명시했습니다.
+  - `src/lib/agent-setup.ts`의 4개 언어 `tailnetOnly` 안내에 환경 독립적인 점검 순서(`.ts.net`용 Tailnet 프록시 라우팅 우선 확인 → 동일 Tailnet·MagicDNS/HTTPS Certificates → 임시 Funnel 전환)를 추가하고, `POST /agent/v1/exec` 설명에 선택 필드 `timeout_sec`(기본 60초, 최대 300초)과 `direct` 모드 `program`의 경로 구분자(`/`, `\`, `:`) 금지 규칙을 보강했습니다.
+  - 4개 언어 `README*.md`의 자주 묻는 질문에 Tailscale Serve 연결 정상 표시 시 무응답 연결 종료 점검 항목을 추가했습니다.
+
+## [v0.6.0] - 2026-12-08
+
+### 추가됨
+- **Linux 및 macOS 쓰기 제한 샌드박스 명령 실행과 크로스 디바이스 원격 승인 지원**([#45](https://github.com/Aenvo/MuseLink/pull/45)): Windows에 이어 Linux와 macOS에서도 제어된 명령 실행(Linux: `direct`/`sh`/`bash`, macOS: `direct`/`zsh`/`bash`/`sh`), 로컬 승인 창, 4시간 프로젝트 세션, 단계별 시간 제한 자동 승인 및 `/approval` 크로스 디바이스 원격 승인 콘솔을 완전히 지원합니다.
+  - `core/sandbox`를 공용 추상화 계층과 3개 플랫폼 백엔드(`windows.rs`, `unix_process.rs`, `linux.rs`, `macos.rs`)로 분리했습니다. Linux는 `bubblewrap`(읽기 전용 루트 FS, 작업 공간·작업별 임시 디렉터리만 쓰기 허용, `--unshare-pid --die-with-parent`, `.git/hooks` 읽기 전용 잠금, 민감 디렉터리 `--tmpfs` 마스킹)을 우선 사용하고 불가 시 네이티브 커널 Landlock LSM(Kernel ≥ 5.13)으로 자동 폴백합니다. macOS는 내장 `/usr/bin/sandbox-exec`(Seatbelt) 가용성을 경량 프로브로 확인한 뒤 쓰기 제한 프로필을 동적 생성하여 작업 공간·작업별 임시 디렉터리 외 쓰기를 기본 거부하고, `.git/hooks` 쓰기 차단 및 `.git` 이름 변경/삭제 우회 방지, `LaunchAgents`/`LaunchDaemons` 보호, `~/.muse-bridge`·`~/.ssh`·`~/Library/Keychains` 등 읽기/쓰기 차단을 적용하며 `TMPDIR` 중간 상위 디렉터리에는 `file-read-metadata`만 허용합니다. 어떤 플랫폼에서도 샌드박스를 사용할 수 없으면 fail-closed로 거부합니다.
+  - `unix_process.rs`에 독립 프로세스 그룹 기반 하위 프로세스 트리 정리(`setsid`/`setpgid` + `killpg` `SIGTERM → SIGKILL` + `RLIMIT_CORE=0`)와 Finder/Dock에서 실행된 macOS 앱용 `PATH` 보완(`/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin` 등)을 추가했습니다. `exec_policy.rs`에 `sh`/`bash`/`zsh` 모드 및 Unix/macOS 권한 상승·시스템 관리(`launchctl`, `security`, `spctl`, `sandbox-exec`, `osascript` 등)·다운로드 즉시 실행·난독화·강제 삭제·민감 경로(`Library/Keychains`, `LaunchAgents`, `.git/hooks`) 규칙을 확장하고, `lib.rs`에 macOS 승인·연결 전환 창의 전체 Space 임시 표시, 비포커스 상태(전체 화면 앱 포함) 시스템 알림 배너 및 클릭 시 포커스 이동, 자동 숨김 시 이전 앱으로 포커스 반환 및 Dock 클릭 복원을 추가했으며, UI·원격 승인 콘솔·4개 언어 연결 안내 및 문서를 동기화했습니다.
+
+### 수정 및 개선
+- **Windows 쓰기 제한 샌드박스 `.git/hooks`·`.git` 보호 강화, 원격 승인 비정상 종료 표시 구분 및 Windows 명령 출력 인코딩 복원**([#45](https://github.com/Aenvo/MuseLink/pull/45)): Windows 샌드박스에서도 Linux·macOS와 동일하게 `.git/hooks`·`.git/config` 쓰기·삭제 및 `.git` 이름 변경 우회를 차단하고, 원격 승인 페이지에서 0이 아닌 종료 코드가 초록색 「성공」으로 표시되던 문제와 비 UTF-8 Windows 출력 깨짐을 수정했습니다.
+  - `core/sandbox/windows.rs`에서 `<cwd>/.git/hooks`(상속 및 기존 하위 항목)와 `<cwd>/.git/config`에 작업 공간 전용 합성 SID 대상 `DENY_ACCESS` 쓰기 보호를 적용(ACL 빠른 경로에서도 무조건 검증)하고, 자식 프로세스 실행 중 `.git`·`.git/config`·`.git/hooks` 및 기존 hook 파일에 비상속·`FILE_SHARE_DELETE` 제외 읽기 가드 핸들을 유지해 삭제/이름 변경 우회를 차단합니다(종료 시 자동 해제되어 일반 호스트 프로세스에 영향 없음).
+  - `core/remote_approval_assets/app.js`에 4개 언어 비정상 종료 상태(`비정상 종료` / `Exited` / `异常退出` / `異常終了`)와 경고 스타일을 추가하고, `core/exec_runtime.rs`에 UTF-8 우선 디코딩 후 비 UTF-8 바이트를 Windows OEM/ANSI 코드페이지(`MultiByteToWideChar`)로 변환하는 `decode_process_output`을 추가했습니다.
+- **macOS에서 아래로 스크롤하거나 입력란에 포커스한 뒤 다시 위로 올릴 때 상단 제목 표시줄과 내비게이션 탭이 가려져 돌아오지 않는 문제 수정**([#45](https://github.com/Aenvo/MuseLink/pull/45)): 루트 문서와 스크롤 컨테이너의 `overflow` 및 `overscroll-behavior` 경계를 고정해 긴 페이지에서도 상단 영역이 항상 유지되도록 했습니다.
+  - `src/index.css`, `src/App.tsx`, `src/components/ui/scroll-area.tsx`에서 `html`/`body`/`#root`, `<main>`, `<Tabs>`, `ScrollArea`에 `overflow: hidden`과 `overscroll-behavior`를 적용해 WKWebView 오버스크롤 전파 및 `scrollIntoView`로 인한 외부 문서 스크롤을 차단했습니다.
+
+## [v0.5.6] - 2026-12-07
+
+### 수정 및 개선
+- **Windows 명령 실행 시 PyTorch / CUDA / 대형 빌드 등 고메모리 작업의 크래시 및 오류 대화상자 멈춤 현상 수정**([#42](https://github.com/Aenvo/MuseLink/issues/42), [@teddyztd](https://github.com/teddyztd) 제보): Windows 샌드박스 JobObject의 메모리 커밋 및 프로세스 수 상한을 호스트 물리 메모리에 맞춰 동적으로 상향하고, 명시적으로 승인된 `unsandboxed` 명령에서는 인위적 메모리/프로세스 상한을 제거했으며, `SEM_NOGPFAULTERRORBOX` 상속으로 네이티브 크래시 시 시스템 오류 팝업이 작업을 시간 초과까지 막는 현상을 방지했습니다.
+  - 하드코딩되어 있던 `2 GiB` `JOB_OBJECT_LIMIT_JOB_MEMORY` 상한을 호스트 물리 메모리의 50%(`4–16 GiB` 범위로 클램핑)로 변경하고 기본 프로세스 상한을 `64`에서 `256`으로 확대했으며, 로컬 `config.json`에 로컬 전용 `exec_memory_limit_mb` 옵션을 추가했습니다(`0`이면 커밋 상한 비활성화, 양수는 `512 MiB–256 GiB`로 클램핑).
+  - 명시적으로 승인된 `unsandboxed` 작업은 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`만 유지해 취소·시간 초과·종료 시 하위 프로세스 트리를 깔끔히 정리하면서 메모리/프로세스 상한을 적용하지 않도록 했으며, `core/sandbox.rs`에서 자식 프로세스 실행 전 `SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX`를 활성화했습니다.
+
+## [v0.5.5] - 2026-12-07
+
+### 추가됨
+- **Rust 백엔드 전체 4개 언어 현지화 및 회귀 방지 가드 도입**([#35](https://github.com/Aenvo/MuseLink/pull/35), [#36](https://github.com/Aenvo/MuseLink/pull/36), [#37](https://github.com/Aenvo/MuseLink/pull/37), [#38](https://github.com/Aenvo/MuseLink/pull/38), [@andyvandaric](https://github.com/andyvandaric) 기여): 백엔드의 모든 오류 메시지, 상태 안내 및 런타임 로그가 앱 언어 설정(간체 중국어·영어·일본어·한국어)을 완전히 따르도록 전환해 비중국어 환경의 중국어 하드코딩 출력을 해소했습니다.
+  - `profile.rs`에 `CURRENT_LANGUAGE`, `msg`/`msgf`/`msg_for`/`msgf_for` 및 두 가지 정적 가드 테스트(예외 목록이 빈 `no_hardcoded_cjk_outside_localization_calls`와 일본어/한국어 슬롯의 영어 자리표시자를 차단하는 `no_english_placeholders_in_ja_ko_slots`)를 추가하고, 테스트 빌드에서는 `#[cfg(test)] thread_local!` 스레드 격리로 병렬 테스트 간 경쟁 상태를 제거했습니다.
+  - `v0.5.4`에서 추가된 `core/everything.rs` 저하 진단 로그와 `tunnel.rs` 포트 재배치 오류를 포함해 백엔드 프로덕션 소스 24개 전체의 일본어·한국어 번역을 빠짐없이 완성했습니다.
+
+### 수정 및 개선
+- **모든 언어에서 제품명을 MuseLink로 통일**: 간체 중국어 UI 제목, 창 제목, 시스템 트레이, 설정/정보 설명, 업데이트 알림 및 원격 승인 콘솔을 포함해 제품 표시명을 모두 `MuseLink`로 통일했습니다.
+- **복사 버튼 피드백 인터랙션 통일**: 「토큰 안전 복사」「토큰 복사」「전용 토큰 복사」「연결 안내 복사」「이름 변경 안내 복사」 및 주소 복사 버튼 클릭 시 아이콘이 체크 표시로 전환되고 2초간 「토큰 복사됨 / 안내 복사됨 / 복사됨」 문구와 성공 토스트를 일관되게 표시합니다.
+- **Muse 보안 카드 토큰 등록 시 루트 `GET /`가 404를 반환해 연결에 실패하던 문제 수정**([#41](https://github.com/Aenvo/MuseLink/issues/41), [@KenNakanaka](https://github.com/KenNakanaka) 제보): 공개 주소 루트 경로 `/`에 민감 정보가 없는 최소 상태 응답을 추가해 보안 카드의 사전 연결 확인이 통과하고 `/agent/v1` 토큰 검증으로 정상 진행되도록 했습니다.
+  - `core/api.rs` 루트 라우터에 `GET /`(Axum이 `HEAD /`도 함께 처리)을 등록해 레거시 `/api/*` 활성화 여부와 무관하게 `Cache-Control: no-store`와 함께 `200 {"ok":true}`를 반환합니다. 버전·경로·토큰 상태는 노출하지 않으며 `allow_unauth` 속도 제한(초과 시 `429`)을 유지하고 `POST /` 및 미정의 경로는 기존대로 `404`를 반환합니다.
+  - 공개 상태 확인은 `Stats::hit_public`으로 별도 집계해 인증 실패 횟수나 파일 활동 통계를 오염시키지 않도록 했으며, `health_probe_audit_states`로 최초 `200`은 기록하되 연속 `200` 중복 기록은 억제(오류 또는 재연결 시 초기화)하고 단위 테스트와 실제 TCP 루프백 계약 테스트(`tests/tcp_contract.rs`)를 추가했습니다.
+  - `lib.rs`와 `service.rs`에서 런타임 언어 초기화를 앞당겨(OS 로캘 선반영 후 `AccessRuntime::open` 전에 `desktop-state.json` 언어 적용) 콜드 스타트 초기 구성 오류도 사용자 언어로 표시되도록 했습니다.
+
+## [v0.5.4] - 2026-12-06
+
+### 추가됨
+- **Tailscale HTTPS 포트 충돌 시 자동 재배치 지원**([#34](https://github.com/Aenvo/MuseLink/pull/34), [@andyvandaric](https://github.com/andyvandaric) 기여): Tailscale Funnel / Serve 시작 시 설정된 HTTPS 포트가 다른 서비스에 의해 사용 중이면 사용 가능한 후보 포트로 자동 전환해 계속 실행하며, 연결 화면·설정 안내·`/agent/v1/connection`에 실제 바인딩 포트와 기존 포트 안내를 표시하고 저장된 포트 설정은 덮어쓰지 않습니다.
+  - Funnel은 설정 포트를 우선 시도한 뒤 `8443` / `443` / `10000` 순으로 폴백하고, Serve는 설정 포트부터 최대 10개 후보를 오름차순 탐색합니다(비어 있는 명시적 `443`은 유지하고 폴백 시 `443` 회피). `POST /agent/v1/connection/switch-request`로 로컬 확인된 전환은 확인 포트를 고정하며 충돌 시 임의 변경 대신 오류를 반환합니다.
+  - `TunnelStatus` / `TunnelObservation`에 런타임 전용 `effective_https_port`와 `relocated_from`만 게시하며(`desktop-state.json` 미수정), `reconcile_tunnel` 주기 점검에서도 메타데이터를 유지하고 UI에 4개 언어 배너를 1회만 렌더링합니다.
+- **로컬 설정 기반 `exec` 동시 실행 상한 지원**([#30](https://github.com/Aenvo/MuseLink/pull/30), 관련 [#28](https://github.com/Aenvo/MuseLink/issues/28), [@andyvandaric](https://github.com/andyvandaric) 기여): 하드코딩되어 있던 4개 동시 실행 제한을 로컬 `config.json`에서 조정 가능한 유계 설정(기본 8, 유효 범위 1–32)으로 변경하고 단기 대기를 파일 작업 슬롯 밖으로 분리해 다중 에이전트 환경에서도 파일 API 지연을 줄였습니다.
+  - `core/config.rs`의 `BridgeConfig`에 `exec_concurrency_limit` 필드를 추가했습니다(로컬 설정 전용으로 `/agent/v1/*`나 원격 승인에서 수정 불가, `1..=32` 클램핑, 무제한 모드 미제공). `core/exec_runtime.rs`는 토큰 전체 전역 집계와 HTTP `429` 응답을 유지합니다.
+  - `agent_exec_submit`의 `wait_ms` 단기 대기를 `file_jobs` 세마포어 밖으로 이동하고 `ExecJobStatus::Running && wait_ms != Some(0)`일 때만 수행하도록 제한해 `AwaitingApproval` 요청이 즉시 `202`를 반환하며 `/read`·`/write`·`/list`를 막지 않습니다.
+
+### 수정 및 개선
+- **Tailscale 초기 연결 안내·사전 점검 및 상태 분류 개선**: `HTTPS Certificates` 미활성화 또는 Tailscale 미로그인 상태가 「포트 충돌 / 로컬 포트 충돌」로 잘못 표시되던 문제를 수정하고, 연결 페이지와 초기 설정 안내에서 Tailscale 로그인 및 `HTTPS Certificates` 상태를 비동기로 사전 점검해 DNS 설정 바로가기 및 다시 감지 버튼을 제공했습니다. 또한 누락된 도구 이름(`Tailscale` / `cloudflared`)을 명시하고 창으로 돌아올 때 의존성을 자동 재검사하도록 개선했습니다.
+  - `src/lib/connection-presentation.ts`와 `src/App.tsx`에서 `!api_up && health === "Conflict"`일 때만 로컬 포트 충돌로 표시하고, 터널 구성·사전 조건 미충족은 「연결 확인 필요」로 분류하며 `HTTPS Certificates` 오류 시 `open_tool_setup("tailscale_dns")` 바로가기 버튼을 함께 표시합니다.
+  - `src-tauri/src/tunnel.rs`, `service.rs`, `lib.rs`에 캐시 기반 비동기 명령 `check_tailscale_preflight`(`tailscale status --json`의 `BackendState`·`CertDomains` 분석)를 추가하고 Windows의 `%ProgramFiles%\Tailscale\tailscale.exe` 및 `%ProgramFiles(x86)%` 탐색 경로를 보강했으며, `src/lib/use-bridge.ts`가 도구 미감지 또는 사전 점검 미충족 상태에서 창이 다시 보일 때 자동 재검사하도록 수정했습니다.
+  - `src/pages/connection.tsx`, `src/components/setup-guide.tsx`, `src/components/connection-switch-dialog.tsx` 및 4개 언어 `README*.md`에서 `MagicDNS` / `HTTPS Certificates` 안내 카드와 DNS 바로가기 링크를 기본 Tailscale Funnel 및 초기 안내 2단계까지 확장하고, Muse 클라우드 PC 기준으로 Tailscale Serve와 Funnel 선택 조건을 명확히 정리했습니다.
+- **로그 및 진단 P2 업그레이드: 감사 오류 사유 노출, 위험도별 배지, 환경 스냅샷 포함 내보내기 및 Everything 저하 진단 로그**: 실패한 감사 기록과 `GET /agent/v1/logs`에 마스킹된 구체적 오류 요약을 추가하고, 로그 화면에 빨강/노랑 위험 배지 및 런타임 분류 태그를 적용했으며, 내보내기 파일에 환경 스냅샷 헤더와 기본 활성화된 로컬 경로·도메인 마스킹 스위치를 추가하고 Windows Everything 시작/NTFS 실패를 더 이상 묵음 처리하지 않고 기록합니다.
+  - `core/audit.rs`와 `core/api.rs`의 `AuditEntry`에 선택적 `error` 필드를 추가했습니다(`code >= 400`일 때 마스킹·최대 160자로 저장하며 `GET /agent/v1/logs`, 테이블 요약 및 상세 모달에 노출).
+  - `src/pages/logs.tsx`에서 `Badge`의 `danger`(`error` / `5xx` / `401` / `403`) 및 `warning`(`warning` / 기타 `4xx`) 변형을 적용하고 `info`와 HTTP `2xx`를 차분한 「정상」 결과로 통일했으며, 단일 분류 태그와 독립된 「작업 → 상세」 열, 상세 모달 상단의 구조화된 요약(유형·결과·출처·엔드포인트·경로·크기·실패 사유) 및 펼쳐진 JSON 보기로 정리했습니다. `src/components/log-export-dialog.tsx`와 `src-tauri/src/lib.rs`에서 JSONL/CSV 내보내기 첫 부분에 환경 스냅샷(버전/OS/아키텍처/설치 형태/터널/포트/의존성/인덱스 상태)을 포함하며 로컬 경로·URL·`*.ts.net`·사용자 지정 도메인·터널 ID 마스킹 옵션을 지원합니다.
+  - `core/everything.rs`에 `RuntimeLogCategory::Index` 경고(60초 중복 억제)를 연동해 디렉터리 준비 실패, 관리형/NTFS 인스턴스 시작 실패 및 비정상 종료, 볼륨 인덱스 검증 미완료 시 마스킹된 OS 오류 코드를 기록합니다.
+- **사용자 홈 디렉터리가 Junction/심볼릭 링크일 때 Agent 토큰 저장이 차단되던 문제 및 첫 실행 로그 쓰기 오류 수정**([#40](https://github.com/Aenvo/MuseLink/issues/40), [@applemoremore](https://github.com/applemoremore) 제보): Windows 디렉터리 Junction으로 이전된 사용자 프로필이나 Unix 심볼릭 링크 홈 환경에서도 Agent 토큰 생성·저장, 원격 승인 저장소, 인덱스 캐시 정리 및 홈 하위 일반 허용 폴더·바탕 화면 경로 인식이 오탐 차단되지 않도록 수정하고, 첫 실행 시 데이터 폴더 미생성으로 `entity not found`가 발생하던 문제도 함께 해결했습니다.
+  - `core/config.rs`, `profile.rs`, `service.rs`, `core/access_runtime.rs`에서 OS가 반환한 기준 디렉터리(`dirs::home_dir()`, `dirs::data_local_dir()`)만 정규화(일반 Windows 드라이브의 `\\?\` 접두사 제거)하고 허용 폴더 저장·로드 및 바탕 화면 경로 탐색에서도 선두 홈 접두사만 실제 경로로 치환합니다. `.muse-bridge` 자체, 자격 증명 파일 및 홈 하위 폴더의 Junction/심볼릭 링크는 기존과 같이 `reject_reparse_ancestors`와 핸들 검증으로 엄격히 차단합니다.
+  - `core/audit.rs`의 `Audit::append`에서 로그 파일을 열기 전 누락된 상위 디렉터리를 자동 생성하도록 보완(`storage::atomic_write`와 일관)해 Windows 첫 설치 실행 시 `server.log`의 `entity not found` 오류를 제거하고, Junction/심볼릭 링크 및 상위 디렉터리 생성 단위 테스트를 추가했습니다.
+
+## [v0.5.3] - 2026-12-06
+
+### 추가됨
+- **격리된 Muse 진단 로그 API(`GET /agent/v1/logs`)**: `~/.muse-bridge` 원본 로그 파일 보호를 유지한 채 유효한 인증 Muse가 별도 설정 없이 자신의 마스킹된 감사 로그와 터널·인덱스·상태 런타임 이벤트만 안전하게 조회하여 원격 장애를 빠르게 진단할 수 있습니다.
+  - `GET /agent/v1/logs`는 활성화된 인증 Agent 토큰만 허용합니다(미인증·레거시 토큰·헬스 프로브 자격 증명 거부). 감사 로그는 호출 `token_id`로 엄격 격리해 다른 토큰·`/approval/*`·레거시 `/api/*`·`/internal/timed-grant`를 제외하고 `actor`의 원격 승인 기기 ID와 이름을 제거합니다.
+  - `Audit`에 화이트리스트 기반 `RuntimeLogCategory`(`tunnel` / `index` / `health` / `service`)를 도입해 미분류·내부 관리 이벤트를 차단하고, URL·로컬 포트·호스트 절대 경로·토큰을 마스킹하며 기본 30건(최대 50건)·32 KiB 이하 하드 상한(`truncated` 플래그 포함)으로 반환합니다.
+- **Muse 요청·로컬 확인 기반 터널 전환 및 Cloudflare 단계별 안내**: 인증된 Muse가 `GET /agent/v1/connection`으로 `tailscale_cli_ready` / `cloudflare_configured` 준비 플래그(도메인·자격 증명 비노출)를 확인하고 `POST /agent/v1/connection/switch-request`로 Serve / Funnel / Cloudflare 전환을 요청할 수 있습니다. AI 임의 전환은 금지되며 모든 방향(Funnel → Serve 포함)이 PC 전용 확인 창에서 승인된 뒤 약 500ms 지연 후 전환을 실행합니다.
+  - 유효한 `POST /agent/v1/connection/switch-request`는 현재 터널을 끊지 않고 `202 Accepted`를 반환하며 동일 토큰에서 `GET /agent/v1/connection/switch-request/{id}`로 결과를 조회할 수 있습니다. 로컬 확인 모달은 요청 Muse(이전 이름·로컬 메모 포함), 현재→대상 방식, 노출 범위 변화, 기존 URL 만료 경고를 표시하며 원격 `/approval` 대리 승인은 차단됩니다.
+  - Cloudflare 미구성 상태에서는 즉시 `409 cloudflare_not_configured`와 구조화된 단계별 안내를 반환해 사용자가 로컬 **연결** 탭의 네임드 터널 마법사로 설정하도록 안내합니다(자격 증명을 AI로 전달 금지). 또한 `DesktopState`에 `saved_cloudflare`를 보존해 Tailscale 전환 후에도 설정이 유지됩니다.
+
+### 수정 및 개선
+- **내장 API 시작 상태 프로브 강화 및 상세 실패 진단 로그 기록**([#39](https://github.com/Aenvo/MuseLink/issues/39), [@zzahng87-cell](https://github.com/zzahng87-cell) 제보): 시작 및 주기 점검 상태 확인이 TCP FIN 종료를 기다리지 않고 `Content-Length` / `chunked` 본문 수신 완료 즉시 반환하도록 개선(`HTTP/1.0` 및 투명 루프백 프록시 대응)하고, 실패 시 정확한 단계·OS 오류 코드·마스킹된 상태 줄을 `server.log`에 기록합니다.
+  - `service.rs`의 `probe_owned_api` / `probe_owned_agent_api`를 `probe_local_http_health`로 통합하고 `Host: 127.0.0.1:<port>` 및 5초 제한 시간을 적용했습니다. 실패 시 `RuntimeLogCategory::Health`로 `stage`(`connect` / `write` / `read` / `status` / `body`), `ErrorKind`, OS 오류 코드, 수신 바이트 수, 축약 상태 줄만 기록(토큰 및 타 서비스 본문 비노출)하며 6개 시나리오의 크로스 플랫폼 단위 테스트를 추가했습니다.
+- **연결 테스트·Cloudflare 터널 종료·시작 오류의 실패 진단 로그 보강 및 업데이트 경고 필터 누락 수정**: 연결 테스트 실패, `cloudflared` 비정상 종료, 내장 API 작업 중단, 포트 바인딩 및 시작 구성 오류 시 마스킹된 실패 단계와 오류 코드를 `server.log`에 기록하도록 보강하고, 업데이트 경고가 **오류 및 경고** 필터에서 누락되던 문제를 수정했습니다.
+  - `lib.rs` / `service.rs`에서 `test_public_connection` 실패 시 실패 단계·HTTP 상태 코드·하위 IO 오류 코드를 `RuntimeLogCategory::Health`로 기록(URL 및 응답 본문 비노출)하고, `service.rs`에 `api_task` 종료 사유·`TcpListener::bind` OS 오류 코드·시작 구성 오류 기록 및 `Health` 상태별 `publish()` 로그 레벨 매핑(`Down`/`Conflict`는 `error`, `Degraded`는 `warning`)을 반영했습니다.
+  - `tunnel.rs`에서 `cloudflared` 종료 코드와 마스킹된 오류 출력(URL·호스트 경로·토큰 차단)을 수집하고 `edge_ready`를 `Host: 127.0.0.1:<port>` 및 HTTP 응답 경계 읽기 방식으로 강화했으며, `updater.rs`의 9곳 `"warn"`을 `"warning"`으로 통일하고 `audit.rs`의 잠금 `.unwrap()` 제거 및 기존 `"warn"` 로그 필터 호환성을 추가했습니다.
+
+### 엔지니어링 및 테스트 개선
+- **명령 승인 대기열 플러딩 방지 상한 강화**: `POST /agent/v1/exec` 승인 대기열에 토큰별·전역 하드 상한을 추가하여 폭주하거나 재시도 루프에 빠진 에이전트가 데스크톱 승인 창을 도배하거나 다른 Muse의 승인 흐름을 막는 상황을 방지했습니다.
+  - `core/exec_runtime.rs`에 토큰당 최대 8건(`MAX_PENDING_APPROVALS_PER_TOKEN`)·전역 최대 24건(`MAX_PENDING_APPROVALS`) 상한을 적용해 초과 시 HTTP `429`(`too many pending approvals; wait for approval or expiry`)를 반환하도록 하고 단위 테스트를 추가했습니다.
+- **Agent 토큰 저장소 직접 단위 테스트 추가**([#31](https://github.com/Aenvo/MuseLink/pull/31), [@andyvandaric](https://github.com/andyvandaric) 기여): `core/agent_tokens.rs`에 해시 저장, 인증 조회, 레거시 마이그레이션 멱등성 및 저장소 로드 가드(버전·32개 상한·중복 ID·크기 상한) 직접 단위 테스트를 추가했습니다.
+- **프런트엔드 다국어 테이블 순도 빌드 가드 추가**([#27](https://github.com/Aenvo/MuseLink/pull/27), [@andyvandaric](https://github.com/andyvandaric) 기여): `pnpm build` 전에 `messages.ts`의 영어·일본어·한국어 테이블에 타 언어 문자가 잘못 붙여넣기 되었는지 자동 검사하고 CI 단위 테스트에 연동했습니다.
+  - `muse-connector/scripts/check-en-purity.mjs` 및 `check-en-purity.test.mjs`를 병합하고 `japanese`의 한글 혼입·`korean`의 가나 혼입·0건 파싱 방지로 확장했으며 `.github/workflows/windows.yml`에 `node --test` 단계를 추가했습니다.
+- **Tailscale Serve/Funnel 시간 초과 및 대여 매핑 회귀 테스트 보강**([#25](https://github.com/Aenvo/MuseLink/pull/25), 관련 [#24](https://github.com/Aenvo/MuseLink/issues/24), [@KammyAugust11](https://github.com/KammyAugust11) 기여): 대여 매핑의 HTTPS 사전 검사 생략, 빈 `CertDomains`, 나머지 시간 초과 문구 회귀 테스트를 고정했습니다.
+- **GitHub Actions Node.js 20 지원 중단 경고 제거**: 지원 중단 예정인 Node.js 20 대상 액션을 네이티브 Node.js 24 지원 메이저 버전으로 업그레이드했습니다.
+  - `.github/workflows/windows.yml`, `release.yml`, `signpath-test.yml`을 `actions/checkout@v6`, `actions/setup-node@v6`, `pnpm/action-setup@v6`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`로 업데이트했습니다.
+
+## [v0.5.2] - 2026-12-05
+
+### 추가됨
+- **백그라운드 자동 업데이트 확인, 3대 OS 네이티브 데스크톱 알림 및 트레이 새 버전 바로가기**: 메인 창이 시스템 트레이에 숨겨져 있어도 백그라운드에서 주기적으로 업데이트를 확인하며, 새 버전이 감지되면 Windows / macOS / Linux 네이티브 알림으로 알려 드립니다(단일 실행 세션 내 중복 알림은 억제하되, 앱 종료·재부팅 후 다음 실행 시 다시 알림. **설정 → 일반**에서 켜기/끄기 가능). 트레이 메뉴의 **새 버전 vX.Y.Z 사용 가능** 항목으로 업데이트 상세 모달을 바로 열 수 있습니다.
+  - Rust 백엔드 `updater.rs`에 백그라운드 확인 스케줄러(시작 15초 후 첫 확인, 성공 후 8시간 주기, 실패 시 30분 후 재시도)를 추가하고 `tauri-plugin-notification` 및 `tray.rs` 동적 트레이 메뉴 항목(Linux AppIndicator 스레드 안전을 위해 표시 상태 변경 시에만 메인 스레드에서 메뉴 재구성)을 연동했습니다.
+  - `DesktopState`에 `update_notifications_enabled`(기본 켜짐)를 추가해 설정 화면 및 4개 언어 UI에 반영했으며, `use-updater.ts`를 백엔드 이벤트 구독 구조로 전환해 알림 또는 트레이 항목 클릭 시 창을 앞으로 가져오고 **정보 → 업데이트 상세**로 바로 이동하도록 했습니다.
+- **읽기 전용 연결 상태 엔드포인트 `/agent/v1/connection`**: 인증된 Muse가 현재 터널 방식, 노출 범위(`tailnet` / `public`), HTTPS 포트, 원격 승인 및 PIN 설정 상태를 읽기 전용으로 조회해 보안 설정 점검 안내에 활용할 수 있습니다.
+  - `core/api.rs` 및 `service.rs`에 `GET /agent/v1/connection`을 추가했습니다(인증된 Agent 토큰만 허용하며 미인증·레거시 토큰·헬스 프로브 자격 증명은 거부). 호스트명·터널 ID·로컬 경로를 노출하지 않고 `version`, `provider`, `exposure`, `tailnet_only`, `https_port`, `tunnel_enabled`, `desired_enabled`, `remote_approval`(`enabled` / `mode` / `pin_configured`)만 반환하며 4개 언어 연결 안내(`agent-setup.ts`)에도 반영했습니다.
+
+### 수정 및 개선
+- **Tailscale 1.106.4 이상에서 「Tailscale 구성 구조를 알 수 없어 전달 설정을 변경하지 않았습니다」 오류가 발생하던 문제 수정**([#23](https://github.com/Aenvo/MuseLink/issues/23), [@pansy023](https://github.com/pansy023) 제보): 최신 Tailscale의 `ServeConfig` 최상위 키를 모두 인식해 연결 시작·전환 시 오탐 차단을 해소하고, 향후 알 수 없는 키가 등장해도 최상위 키 이름만 안전하게 표시합니다.
+  - `tunnel.rs`에서 공식 `ServeConfig` 최상위 6개 키(`Web`, `TCP`, `AllowFunnel`, `Services`, `Foreground`, `ETag`)를 모두 인식해 `ETag`와 `Services`를 안전하게 허용하고 `Foreground` 중첩 구성을 재귀 검사하여 `https_port` 충돌을 확인합니다. 알 수 없는 키 발생 시 도메인이나 경로를 노출하지 않고 정렬된 최상위 키 목록만 표시하며 `i18n.tsx` / `messages.ts` 4개 언어 진단 및 단위 테스트를 보완했습니다.
+- **Tailscale Serve/Funnel 최초 활성화 시 명령 시간 초과 수정 및 HTTPS Certificates 사전 확인 추가**([#24](https://github.com/Aenvo/MuseLink/issues/24), [@duyulo](https://github.com/duyulo) 제보): 새 Serve/Funnel 매핑을 만들기 전에 Tailnet의 HTTPS Certificates 활성화 여부를 먼저 확인해 명확한 해결 안내를 표시하고, 최초 TLS 인증서 발급에 맞춰 쓰기 명령 제한 시간을 90초로 늘리며 시간 초과 시 해당 하위 명령을 함께 표시합니다.
+  - `tunnel.rs`에서 새 매핑 생성 전 `tailscale status --json`의 `BackendState == "Running"` 및 비어 있지 않은 `CertDomains`를 검사(미설정 시 `configuration_conflict`로 불필요한 재시도 중지). `run_cli` 제한 시간을 조회 15초 / Cloudflare 쓰기 30초 / Tailscale `serve`·`funnel` 쓰기 90초로 분리하고 터널 ID·호스트명·로컬 포트를 노출하지 않는 하위 명령 포함 오류 메시지, 4개 언어 진단 및 단위 테스트를 추가했습니다.
+- **로그 페이지 전면 개선, 앱 전체 복사 알림 통일 및 개요 페이지 중복 카드 정리**: 로그 페이지의 기본 보기를 **모든 유형** 통합 타임라인으로 구성하고 검색창 오른쪽의 툴팁 지원 상태 확인 접기 아이콘, 장애 분석용 시간 프리셋(전체 기간 / 5분 / 15분 / 1시간 / 6시간 / 오늘 / 24시간 / 7일) 및 이전 날짜의 월/일 표시, 페이지당 20/50/100건 페이지네이션, **명령 실행**·**승인 기록**의 승인/만료 통합 표시, 상세 모달 우측 상단 복사 아이콘(자동 툴팁 방지) 및 GUI 전체 복사 성공 토스트 통일, 그리고 토큰 생성 및 연결 완료 후 개요 상단에 남아 있던 중복 안내 카드 제거를 반영했습니다.
+  - 백엔드 `core/api.rs`에서 `/agent/v1/health`와 `/api/health?compact=1`의 정상 연속 200 중복 디스크 기록을 억제(상태 전환·실패·복구는 항상 기록)하고, 프런트엔드 `logs.tsx` 및 `log-export-dialog.tsx`에 `all` / `approvals` 범위, `접근` / `런타임` / `승인` 출처 배지, 연속 `health 200` 접기 카운트(`×N`), `/internal/approval-expired`(408)·시간 제한 자동 승인·로컬/원격 승인 결정 통합 표시를 추가했습니다.
+- **SignPath Windows 코드 서명 릴리스 CI 게이트 및 독립 테스트 워크플로 추가**: `.github/workflows/release.yml`에 저장소 변수로 제어되는 SignPath Authenticode 서명 및 Tauri `.sig` 재서명 단계를 연동하고(정식 인증서 발급 전까지 기본 비활성화로 릴리스를 막지 않으며 프로덕션 릴리스에서 `test-signing` 사용 차단), 릴리스를 생성하지 않고 `test-signing`을 단독 검증할 수 있는 수동 실행 워크플로 `.github/workflows/signpath-test.yml`을 추가했습니다.
+  - SignPath가 활성화되면 미서명 `MuseLink-<version>-windows-x64-setup.exe`만 업로드해 서명 요청을 보내고, `Get-AuthenticodeSignature` 및 SHA256 변경을 검증한 뒤 `tauri signer sign --app-version`으로 Minisign `.sig`를 재생성한 다음 최종 `windows-assets` 업로드 및 빌드 출처 증명(Attestation)을 수행합니다.
+
+## [v0.5.1] - 2026-12-04
+
+### 보안 강화
+- **미인증 승인 상태 응답 최소화, 「원격 웹 페이지만」 로컬 승인 차단 및 공개 터널 PIN 미설정 경고 추가**: 미인증 `GET /approval/api/state`가 이제 `{"authenticated": false}`만 반환해 페어링 전 호스트명과 모드를 노출하지 않습니다. **원격 웹 페이지만** 모드에서는 대상 PC에서의 명령 승인을 실제로 차단(조회·거부만 허용)하여 오클릭을 방지합니다. 공개 HTTPS 터널에서 원격 승인이 켜져 있으나 고위험 확인 PIN이 미설정된 경우 **연결**과 **파일 권한 → 원격 승인**에 경고 배너와 **PIN 설정** / **Serve로 전환** 바로가기 버튼을 표시합니다.
+  - 페어링 잠금 시 HTTP 429 응답에 `retry_after_sec`를 포함해 웹 콘솔에서 남은 잠금 초를 표시하며, 거부된 `decide` 시도(404)와 만료된 승인 카드를 감사 로그에 기록(`actor = "expired"` 및 생성·만료 시각 포함)하되 외부 응답은 일관되게 404를 유지합니다.
+  - 3단계(전체 허용) 사용자 지정 시간이 4시간을 초과할 경우 데스크톱과 웹 모두에서 시간 숫자 재입력 확인을 요구하며, 4개 언어 README에 **Tailscale Serve(Tailnet 전용) + PIN** 권장 조합을 명시했습니다. `service.rs`와 `approval-dialog.tsx`에서 `remote_only` 활성 시 로컬 `allow_once`/`allow_session`을 차단(긴급 거부는 유지)합니다.
+- **전이 의존성 `cookie`를 `0.18.3`으로 업데이트해 보안 권고 해결**([#22](https://github.com/Aenvo/MuseLink/issues/22), [@ujjwalD16](https://github.com/ujjwalD16) 제보): `Cargo.lock`의 Tauri 전이 의존성 `cookie`를 `0.18.2`에서 `0.18.3`으로 올려 GHSA-8wcq-xq25-7fhm / RUSTSEC-2026-0594를 해결했습니다.
+  - 함께 제보된 Linux GTK3 전이 의존성 `glib 0.18.5`(RUSTSEC-2024-0429)도 검토했습니다. Tauri 2.x 상위 GTK3 바인딩(`gtk 0.18` / `webkit2gtk 2.0`) 제약으로 현재 `0.20` 단독 업그레이드는 불가하나, Windows·macOS 빌드에는 포함되지 않으며 MuseLink는 영향을 받는 `glib::VariantStrIter` API를 호출하지 않습니다.
+- **오픈소스 코드 서명 정책 문서 추가**([#21](https://github.com/Aenvo/MuseLink/pull/21)): `CODE_SIGNING_POLICY.md`를 추가하고 4개 언어 README에 링크를 동기화했습니다.
+
+### 수정 및 개선
+- **새 토큰 대화상자 버튼·복사 피드백, 기기 목록 간격 수정 및 만료 세션 페이지네이션·연결 안내 개선**: 새 토큰 대화상자에서 **연결 안내 복사**를 주 버튼, **토큰 안전 복사**를 보조 버튼으로 교체하고, 복사 피드백 누락 및 토큰 복사 후에도 「안내 복사됨」이 남던 문제를 수정했습니다. 원격 기기 목록 상단 여백 누락을 수정하고, 원격 승인 웹 콘솔의 브라우저 언어 자동 감지(그 외 영어), 4시간 폴더 권한 **만료됨** 표시와 페이지네이션, 다중 토큰 이름 충돌 방지 및 Tailscale Serve 최초 연결 가이드를 보완했습니다.
+  - `agent-connection.tsx`에 연결 안내 복사 토스트, 대화상자 포커스 트랩 대응 클립보드 폴백, 2초 자동 복원, 토큰 복사·대화상자 닫기 시 복사 상태 즉시 초기화를 추가했습니다. `agent-setup.ts`의 4개 언어 연결 안내에 다른 토큰의 동일 이름 커넥터 덮어쓰기 방지 규칙과 Tailscale Serve 최초 검증 가이드를 추가했습니다.
+  - `remote-approval-panel.tsx` 구분선과 `py-4` 여백을 통일하고 `remote_approval_api.rs`에서 `400 {"error":"invalid_decision","allowed":["deny","allow_once","allow_session"]}`을 반환합니다. R7(비활성 시 404 및 `remote_only` 로컬 승인 차단), R8(크로스 토큰 긴급 비활성화 격리), 원격 승인 경로 민감 환경 변수 제거 회귀 테스트를 추가했습니다.
+
+## [v0.5.0] - 2026-12-03
+
+### 추가됨
+- **크로스 디바이스 원격 명령 승인 콘솔**: Windows의 **파일 권한**에서 선택적으로 활성화하면 다른 PC나 모바일 브라우저의 독립된 `/approval` 콘솔에서 명령을 승인할 수 있으며, **원격 우선 / 원격 전용 / 양쪽 동시 알림** 팝업 라우팅, 3분 일회용 페어링 코드, 선택적 독립 승인 PIN을 지원합니다.
+  - 기존 HTTPS 터널(Tailscale Serve 사설망 전용, Tailscale Funnel, Cloudflare 네임드 터널 호환)에 `/approval`을 마운트하며 기본값은 비활성화(404)입니다. `Authorization` 헤더를 거부해 Muse `agent-token`과 완전히 격리하고, `HttpOnly; SameSite=Strict` 세션 쿠키(`mas_`)와 `X-MuseLink-CSRF` 검증을 적용하며, `remote-approval.json`에는 솔트 해시와 10만 회 반복 PIN 해시만 저장합니다(민감 경로 보호 및 `mas_` 로그 마스킹 적용).
+  - 실시간 롱 폴링(`/approval/api/poll`, 6초 재연결 유예)으로 승인 대기 목록, 최근 30건 실행 기록(웹 콘솔은 페이지당 5건 페이지네이션), 4시간 세션, 시간 제한 자동 승인을 동기화하고 개별 Muse 토큰 L1 긴급 비활성화를 제공합니다(원격으로 대상 PC의 `AccessPolicy` 허용 폴더를 확장하는 것은 금지). 데스크톱과 웹 콘솔 모두 승인 타임아웃을 3분(180초)으로 통일하고 4개 언어 연결 안내를 갱신했습니다.
+- **단계별 시간 제한 자동 승인 및 읽기 전용 시스템 진단 완화**: **2단계 · 샌드박스 전용**과 **3단계 · 고위험 전체 자동 승인**(15/30/60분 프리셋 및 최대 24시간 사용자 지정)을 추가하고, 구조화된 위험 경고·면책 확인 모달, 양쪽 상시 카운트다운 경고 배너, 원클릭 **회수 및 중단**을 제공하며, 순수 읽기 전용 Windows 진단 명령을 세션 확인 단계로 완화했습니다.
+  - `exec_policy.rs`에서 읽기 전용 `sc query`/`qc`, `reg query`, `wevtutil qe`/`gl`/`el`, `driverquery`, `systeminfo` 및 읽기 전용 PowerShell 레지스트리 조회를 `RiskTier::Session`(`system_diag_readonly` 태그)으로 조정했으며, 변경·내보내기·명령 체인은 계속 `Always`를 유지합니다.
+  - 시간 제한 자동 승인은 Muse 토큰별로 격리된 메모리 전용 권한이며(재시작·일시 중지·명령 실행 끄기·토큰 비활성화 시 즉시 초기화), 2단계에서는 고위험·비샌드박스·난독화·다운로드 즉시 실행 명령에 계속 수동 확인을 요구하고 3단계는 기간 내 해당 토큰의 모든 명령을 자동 승인하면서 감사 로그를 완전히 남깁니다. 데스크톱·원격 콘솔 4개 언어 지원 및 트레이 툴팁 연동을 포함합니다.
+
+### 수정 및 개선
+- **업데이트 후 초기 설정 가이드가 다시 나타나고 연결 페이지에서 숨겨도 우측 하단이 사라지지 않던 문제 수정**: **연결** 페이지에서 **가이드 숨기기**를 누르면 우측 하단 플로팅 가이드가 완전히 숨겨지고 복원 플래그도 초기화됩니다. 설정이 미완료 상태면 버튼이 **가이드 계속하기**로 전환되며, 이미 연결된 기기에서는 재시작·업데이트 후 초기 설정 가이드가 다시 표시되지 않습니다.
+  - `App.tsx`에 `"hidden"` 상태와 `dismissGuide()`를 추가하고, Muse 연결 이력이 있는 기기에서는 남아 있던 `localStorage` 복원 플래그를 자동 정리하도록 개선했습니다. `connection.tsx`, `overview.tsx`, `messages.ts`(4개 언어)에 **가이드 계속하기** 상태를 반영했습니다.
+- **일본어 로컬라이제이션 품질 개선** ([#20](https://github.com/Aenvo/MuseLink/pull/20), [@ozekimasaki](https://github.com/ozekimasaki) 기여): 일본어 UI의 글꼴 스택을 로케일별로 수정하고, 중국어에서 유래한 「本機」 표현과 커넥터 이름 「Muse 本機ファイル」을 자연스러운 일본어로 고쳤으며, README.ja.md의 기술 설명을 영어판·구현과 일치시켰습니다.
+  - `index.css`에 `:lang(ja)` / `:lang(ko)` 글꼴 스택을 추가해 Windows에서 일본어·한국어가 Microsoft YaHei의 중국어 자형으로 표시되던 문제를 수정했습니다.
+  - `agent-setup.ts`의 커넥터 표시 이름을 「Muse ローカルファイル」(영어: Muse Local Files)로 통일하고, `messages.ts` 일본어 카탈로그의 「本機」 7건을 「このコンピューター」로 수정했으며 번역투 표현을 다듬고 Tailscale 용어를 「サインイン」으로 통일했습니다.
+  - `README.ja.md`에 SHA-256 파생 워크스페이스 SID, Windows JobObject 기반 자식 프로세스 정리, 4 MiB 청크 권장 이유(터널 안정성)를 보완했습니다.
+
+## [v0.4.1] - 2026-12-01
+
+### 추가됨
+- **한국어 인터페이스 및 문서 지원**([#19](https://github.com/Aenvo/MuseLink/pull/19), 원어민 검수 [@mingyu_wtf](https://x.com/mingyu_wtf)): **설정 → 일반 → 표시 언어**에서 한국어를 선택할 수 있으며, 시스템 언어가 한국어이면 자동으로 적용됩니다. 한국어 README와 변경 로그도 함께 추가했습니다.
+  - 프런트엔드(`i18n.tsx`, `messages.ts`, `agent-setup.ts`, `settings.tsx`, `logs.tsx`, `changelog-dialog.tsx`)와 Rust 백엔드(`profile.rs`, `tray.rs`, `lib.rs`, `updater.rs`)에 `ko`를 연결하고, `README.ko.md`와 `CHANGELOG.ko.md`를 추가했으며, `generate-release-notes.ps1`에 한국어 우선순위와 macOS 첫 실행 안내를 설정했습니다.
+  - 원어민 검수로 UI 문자열 911개와 주요 화면 7개를 모두 확인하고 266개를 다듬었습니다. 설명과 알림은 `~합니다`, 요청은 `~해 주세요`, 확인은 `~하시겠습니까?`로 어조를 통일하고, 딱딱한 `~하십시오` 91곳을 바꿨으며, "선택한 폴더를 열 수 없습니다", "Cloudflare 에지에 연결되었습니다" 등의 오역을 바로잡고 `메인 창`, `일시 중지`, `데스크톱`, `인덱스` 등 용어를 통일했습니다.
+
+### 수정 및 개선
+- **Linux AppImage 파일명 표준화 및 AppImageUpdate(`.zsync`) 지원**: Linux AppImage 배포 파일명을 `MuseLink-<version>-x86_64.AppImage`로 변경하고 표준 `gh-releases-zsync` 업데이트 정보를 내장했으며 `.zsync` 파일을 함께 배포합니다.
+  - `.github/workflows/release.yml`, `generate-updater-manifest.ps1`, `generate-release-notes.ps1` 및 모든 언어의 `README*.md`를 업데이트하여 `.upd_info` 섹션을 검증·내장하고 필요 시 Minisign `.sig`를 재서명한 뒤 `MuseLink-<version>-x86_64.AppImage.zsync`를 생성해 `SHA256SUMS.txt`와 릴리스 파일에 포함했습니다.
+
+## [v0.4.0] - 2026-11-30
+
+### 추가됨
+- **다중 Muse 전용 토큰, 세밀한 권한 범위 지정 및 Muse 이름 자동 동기화**([#5](https://github.com/Aenvo/MuseLink/issues/5) 해결): 단일 호스트에서 여러 Muse에 각각 독립된 토큰을 발급하고 토큰별 작업/폴더 범위를 제한할 수 있으며, 다른 Muse에 영향을 주지 않고 개별 활성화/교체/폐기가 가능합니다. 또한 `POST /agent/v1/client/identity`를 통한 Muse 이름 자동 동기화와 AI가 수정할 수 없는 로컬 메모를 함께 제공하여 승인 및 감사 확인을 지원합니다.
+  - **해시 전용 저장 및 초기 연결 전 메모리 임시 복사**: `core/agent_tokens.rs`와 `agent-tokens.json`(에이전트 접근 차단 및 Unix `0600` 권한 보호 적용)을 추가하여 디스크에는 SHA-256 해시와 마스킹된 힌트(`mfa_ab12…xy89`)만 저장합니다. 새로 생성하거나 교체한 시크릿은 디스크에 기록되지 않고 프로세스 메모리에만 임시 유지되며, Muse가 처음 연결하거나 앱을 재시작할 때까지 목록 행의 **토큰 복사** 버튼으로 개인정보 보호 클립보드에 복사할 수 있습니다. 기존 평문 `agent-token` 파일은 시작 시 자동으로 마이그레이션된 뒤 삭제되어 기존 연결이 끊어지지 않으며, 로컬 및 공개 상태 확인에는 `GET /agent/v1/health`만 허용하는 30초 메모리 전용 논스를 사용합니다.
+  - **권한 교집합, 폴더 트리 부분 선택 및 토큰별 격리**: 각 토큰은 전역 파일 권한 범위 내에서 `search` / `read` / `write` / `exec` 스위치를 개별 구성하고(전역에서 비활성화된 항목은 비활성 상태로 표시되며 마우스 오버 툴팁 제공) 승인된 폴더 및 하위 폴더의 트리 부분 집합을 선택할 수 있습니다(경로를 클릭하여 탐색기/Finder/파일 관리자에서 바로 열기 지원). `/agent/v1/roots`, `locations/desktop`, 파일 읽기/쓰기 및 검색(격리된 범위별 검색 캐시 사용)은 호출 토큰의 권한과 교집합으로 적용됩니다. 명령 작업, 승인 대화상자(동기화된 Muse 이름, 로컬 메모, 이전 이름 알림, 클릭 가능한 작업 공간 경로, 원클릭 명령 복사 및 **이 프로젝트 임시 허용** 툴팁 표시), 세션 허용은 모두 `token_id`별로 격리되어 하나의 토큰을 비활성화·교체·폐기해도 해당 토큰의 작업과 세션만 취소됩니다.
+  - **Muse 이름 동기화 및 호출 주체 감사**: 제어 문자 및 BiDi 스푸핑 문자를 정제하고 분당 5회 속도 제한을 적용한 `POST /agent/v1/client/identity`를 추가했으며, 각 토큰의 실제 권한에 맞춘 연결 안내를 통해 Muse가 첫 연결 시 이름을 등록하고 이름 변경 전 확인을 요청하도록 안내합니다. 감사 로그와 CSV 내보내기에 `token_name` / `token_id` 및 승인 주체 예약 필드가 추가되었으며, **연결** 페이지의 전체 토큰 목록 관리 UI와 **설정 → 데이터**의 바로가기를 모든 지원 언어에 반영했습니다.
+
+## [v0.3.4] - 2026-11-29
+
+### 추가됨
+- **macOS Spotlight 고속 파일 검색 및 자동 폴백**([#17](https://github.com/Aenvo/MuseLink/pull/17), [@Acrabxie](https://github.com/Acrabxie) 기여): macOS에서 승인된 폴더로 제한된 시스템 Spotlight(`/usr/bin/mdfind`) 검색을 우선 사용하고, 인덱스되지 않은 디렉터리나 후보 상한 초과 시 내장 디렉터리 순회 인덱스으로 자동 폴백합니다.
+  - `core/spotlight.rs`를 추가하여 `search.rs` 및 `access_runtime.rs`(`search_spotlight`, `sp-` 커서)에 통합했습니다. 동시 stdout 비우기(파이프 교착 상태 방지), 취소 및 타임아웃 처리, 따옴표/와일드카드 이스케이프, 무손실 `OsStr` 경로 디코딩, 대소문자 구분 볼륨에서의 대소문자 보존 중복 제거, 루트별 캐시된 샘플 커버리지 프로브를 구현하여 미인덱스 폴더가 잘못된 빈 결과를 반환하지 않도록 했습니다.
+  - macOS의 **설정 → 데이터**에서 **Spotlight 인덱스 준비 완료** 상태를 표시하도록 모든 지원 언어를 업데이트하고, Windows 외 환경에서 `open_tool_setup("everything")` 호출 시 플랫폼별 안내를 반환하도록 개선했습니다.
+- **Agent 쓰기용 콘텐츠 버전 사전 조건 추가**: 전체 파일 JSON 읽기 및 쓰기 응답에 콘텐츠 해시 `edit_version`을 반환하며, 쓰기 요청 시 `if_version`을 전달하여 동일한 MuseLink 인스턴스 내 동시 편집으로 인한 무단 덮어쓰기를 방지합니다.
+  - `/agent/v1/read`(전체 파일 JSON) 및 `/agent/v1/write` 모두 `edit_version`(`sha256-...`)을 반환합니다. 조건부 쓰기는 독점 `file_commits` 잠금을 획득하여 실제 파일 해시(16진수 대소문자 무관)를 검증하고, 불일치하거나 파일이 없으면 HTTP 412를 반환하여 호출자가 다시 읽고 병합할 수 있게 합니다(`null`은 무조건 쓰기, 잘못된 형식은 HTTP 400). 모든 지원 언어의 Muse 연결 안내도 함께 업데이트했습니다.
+
+### 수정 및 개선
+- **Tailscale 진단 정보 강화, Unix 파일명 규칙 정비 및 macOS CI 커버리지 확대**([#17](https://github.com/Aenvo/MuseLink/pull/17), [@Acrabxie](https://github.com/Acrabxie) 기여): Tailscale CLI 및 JSON 파싱 오류 시 바이너리 경로, 출력 발췌, 여러 줄 메시지(Funnel 일회성 인증 링크 포함)를 함께 표시하며, Unix 호스트에서 정상 파일명을 허용하고 심볼릭 링크 탈출 테스트를 실행하며 CI에서 macOS Universal 양쪽 아키텍처를 모두 검증합니다.
+  - `tunnel.rs`에서 stderr의 비어 있지 않은 오류 줄을 최대 3줄까지 보존(비어 있으면 stdout 사용)하고 JSON 파싱 실패 시 실행 파일 경로와 잘린 출력을 포함하도록 개선했으며, 공식 `Tailscale.app` 및 Homebrew CLI 탐색을 유지하면서 Unix 폴백 경로로 `~/.local/bin`을 추가했습니다.
+  - `path_guard.rs`의 Windows 전용 경로 규칙(백슬래시 구분자, 드라이브/UNC 접두사, ADS 콜론, 끝 점/공백, 예약된 장치 이름)을 Windows로 한정하고, `api.rs`에서 Unix `symlink_escape` 테스트를 무조건 활성화했으며, `build.rs`에서 `icons/icon.icns`를 감시하고 macOS CI 작업에 `aarch64-apple-darwin` 및 `x86_64-apple-darwin` `cargo check` 단계를 추가했습니다.
+- **지속적 연결 복구 및 Cloudflare 엣지 준비 상태 진단**: 일시적 장애 시 5회 시도 후 포기하지 않고 상한이 있는 백오프로 계속 재시도하며, 포트/매핑 충돌 시 원클릭 **지금 다시 시도** 버튼을 제공합니다. Cloudflare 지정 터널은 정제된 오류 분류와 함께 실제 엣지 준비 상태를 확인합니다.
+  - 슈퍼바이저의 5회 재시도 하드 상한을 제거하고 `15s → 30s → 60s → 120s` 상한 백오프로 전환했으며, 구성/포트 충돌(`Health::Conflict`는 자동 재시도 일시 중지)과 일시적 장애를 분리하고 유지 관리 또는 종료 중 `toggle(true)` 호출을 거부하도록 했습니다.
+  - 관리형 `cloudflared`가 명시적 `--loglevel info --metrics 127.0.0.1:0`으로 실행되며, 시작 후 잠시 대기한 뒤 로컬 `/ready`(`readyConnections > 0`)를 확인합니다. 원시 도구 출력을 로그에 남기지 않고 타임스탬프가 포함된 분류별 DNS/엣지/오리진 진단 정보만 유지하며, 자동 재시작 중에도 엣지 준비가 복구될 때까지 마지막 충돌 진단을 보존하고 **연결** 페이지에 프로세스 상태, 엣지 준비 상태, 로컬 엔드포인트 확인 시각 및 **지금 다시 시도** 버튼을 깔끔하게 표시합니다.
+- **경량 인증 상태 확인 엔드포인트**: 로컬 소유권 확인과 엔드포인트 테스트가 고정 크기의 인증 상태 확인 엔드포인트를 사용하도록 변경하여, 수백 개의 폴더를 승인하더라도 상태 응답 크기 제한을 초과하지 않습니다.
+  - `GET /agent/v1/health`(`{"ok": true, "version": "1"}`) 및 레거시 `GET /api/health?compact=1`을 추가하여 `probe_owned_agent_api`, `probe_owned_api`, `test_public_connection`에 연결했으며, 상태 확인 요청은 감사 로그에 기록되되 파일 활동 카운터에서는 제외됩니다.
+- **크로스 플랫폼 설정 안내, 호스트명 자동 제안 및 명령 실행 가용성 제어**: macOS와 Linux에서도 호스트 이름을 자동으로 제안하고 OS별 Tailscale 도움말 링크를 열며, 명령 실행은 Windows에서 활성화되고 읽기/쓰기 가능한 범위가 있을 때만 안내합니다.
+  - `libc::gethostname`을 통해 Unix `suggested_device_name`을 구현하고 `open_tool_setup`에 Linux용 Tailscale 다운로드/설치 링크를 추가했으며, Windows 전용 설정 문구를 Funnel, Serve, Cloudflare 공급자별 안내로 교체했습니다.
+  - `ExecRuntime::available`과 별도의 `exec_supported` / `exec_available` 스냅샷 필드(사용자 토글 `exec_enabled`와 구분)를 추가하고, `GET /agent/v1/roots`에 `exec` 필드를 포함했으며, 비 Windows 호스트에서는 오래된 설정을 정리하고 `set_exec_enabled(true)`를 거부합니다.
+- **대소문자 구분 볼륨의 파일시스템 ID 기반 폴더 중복 제거**: 폴더 선택 시 소문자 경로 문자열 대신 실제 디렉터리 식별자를 기준으로 중복을 판별하여, 대소문자 구분 볼륨에서 `Project`와 `project`를 각각 독립적으로 승인할 수 있습니다.
+  - `core/handle`에 임시 `(volume, object)` 디렉터리 식별자 검사를 추가하여 `pick_directory`가 재선택 시 기존 표기를 유지하고 `AccessRuntime::validate`가 설정 스키마 버전 변경 없이 중복 디렉터리 별칭을 거부하도록 했습니다.
+- **시작 시 자동 업데이트 확인이 실행 전에 취소되던 문제 수정**: macOS, Windows, Linux에서 MuseLink를 열면 새 릴리스를 안정적으로 확인하여 업데이트 알림을 자동 표시하며, 장시간 실행되는 트레이 세션에서도 절전 해제 또는 온라인 복귀 후 쿨다운 주기에 따라 다시 확인합니다.
+  - `useUpdater`가 전체 `snapshot` 객체에 의존하면서 4초 타이머 실행 전에 `autoChecked`를 설정하던 경쟁 상태를 수정했습니다(초기 `bridge-snapshot` 푸시 또는 1.5초 인덱스 폴링이 클린업을 실행해 타이머를 해제하고 시작 확인을 영구적으로 건너뛰던 문제).
+  - 순수 스케줄링 헬퍼(`updater-schedule.ts`)를 분리하여 창 표시 여부, 쿨다운(성공 후 6시간, 백그라운드 실패 후 10분), `online` 재시도 및 포커스 복귀 확인을 연결했습니다. 트레이에 숨겨진 동안에는 타이머가 실행되지 않고, 백그라운드 실패가 이미 감지된 업데이트를 지우지 않으며, 백그라운드 확인 진행 중 **업데이트 확인**을 클릭하면 진행 중인 요청을 재사용하고 승격합니다.
+  - 플로팅 알림과 함께 **정보** 탭에 은은한 업데이트 알림 점을 추가했고, `updater.rs`에 비 200 HTTP 상태, 읽기 중단 및 매니페스트 파싱 오류 로그를 남기며, 크로스 플랫폼 루프백 모의 QA용 디버그 전용 `auto_update_check_enabled` 플래그(릴리스 빌드에서는 제외)를 추가했습니다.
+
+### 보안 및 안정성
+- **권한 변경 및 프로세스 실행 시 명령 실행 허용 재검증**([#18](https://github.com/Aenvo/MuseLink/pull/18)): 파일 권한을 더 엄격하게 저장하면 접근 권한을 잃은 프로젝트의 실행 중인 명령(자식 프로세스 트리 포함)을 즉시 중지하고 승인 및 세션 허용을 취소하며, 다른 승인된 프로젝트는 계속 실행됩니다.
+  - `AccessRuntime::save_and_reconcile`이 정책 쓰기 잠금 내에서 `ExecRuntime::reconcile_access`를 호출하도록 연결하고, `run_process`에서 네이티브 프로세스 생성까지 `legacy_requests` 읽기 잠금을 유지하여 승인-실행 간 경쟁 구간을 차단했으며, 쓰기 보호된 민감 작업 공간에 대한 `Operation::Write` 검사도 강화했습니다.
+- **Unix 자격 증명 디렉터리 및 토큰 파일 권한 강화**([#18](https://github.com/Aenvo/MuseLink/pull/18)): Linux 및 macOS에서 개인 `~/.muse-bridge` 디렉터리(`0700`)와 토큰 파일(`0600`)에 소유자 전용 권한을 강제하며, 기존 설치 환경도 로드 시 토큰 값을 변경하지 않고 권한을 강화합니다.
+  - `O_DIRECTORY | O_NOFOLLOW`, fd 상대 `openat`/`renameat`, UID 및 `nlink == 1` 검사를 사용하는 `core/token/private.rs`를 추가하여 심볼릭 링크, 하드 링크 및 타 사용자 소유 자격 증명을 거부합니다. macOS에서는 확장 ACL이 있을 경우 제거(ACL 미지원 볼륨은 안전하게 무시)하며, 읽을 수 없는 `agent-token` 파일이 있을 때 조용히 레거시 마이그레이션으로 넘어가지 않고 안전하게 차단합니다.
+- **수동 및 외부에서 수정된 Tailscale Serve / Funnel 매핑 보존**([#18](https://github.com/Aenvo/MuseLink/pull/18)): 기존 수동 Tailscale 매핑을 빌려 사용하는 경우, 일시 중지하거나 종료할 때 로컬 API만 중지하고 수동 또는 외부에서 변경된 전달 규칙을 그대로 보존합니다.
+  - `Borrowed`와 `Created(mapping)` 터널 소유권을 분리하여 `tunnel-owner-v2.json`에 저장(자동 정리 시 레거시 `tunnel-owner.json` 무시)하고, `stop()`은 현재 포트 매핑이 MuseLink가 생성한 정확한 스냅샷과 일치할 때만 `off`를 실행하며 매핑이 보존된 경우 명확한 상태 메시지를 표시합니다.
+- **레거시 `/api/write`에서 문자열 `content` 명시 필수화**([#18](https://github.com/Aenvo/MuseLink/pull/18)): `content`가 누락된 레거시 쓰기 요청은 기존 파일을 조용히 0바이트로 잘라내는 대신 HTTP 400을 반환하고 파일을 그대로 유지합니다(빈 파일을 쓰려면 `"content": ""`를 전달하세요).
+- **릴리스 빌드 및 초안 메타데이터를 검증된 태그 커밋에 고정**([#18](https://github.com/Aenvo/MuseLink/pull/18)): 태그 푸시와 수동 Release 워크플로 실행 모두 태그, 3개의 패키지 매니페스트 및 다국어 변경 로그를 사전 검증한 뒤 해당 정확한 커밋에서 모든 플랫폼 자산, 업데이터 매니페스트 및 릴리스 노트를 빌드합니다.
+  - `muse-connector/scripts/resolve-release-source.ps1` 및 회귀 테스트 `muse-connector/tests/release_source.py`를 추가하고, `generate-release-notes.ps1`의 릴리스 노트 링크를 검증된 커밋 SHA에 고정했으며, CI(`.github/workflows/windows.yml`)에 Linux / macOS Rust 테스트 작업과 릴리스 리졸버 테스트를 확장했습니다.
+
+## [v0.3.3] - 2026-11-28
+
+### 개선 및 추가됨
+- **Tailscale Serve(Tailnet 전용) 연결 공급자 및 사용자 지정 HTTPS 포트 추가**: Muse와 대상 장치가 동일한 Tailnet을 공유하는 경우 **연결**에서 Tailscale Serve로 전환하여 경고 없이 관리형 비공개 HTTPS 전달을 사용할 수 있으며, 443 포트가 다른 서비스에서 사용 중일 때 대체 HTTPS 포트를 선택할 수 있습니다.
+  - `tailscale_serve` 공급자 및 `https_port` 설정(`tunnel.rs`, `profile.rs`, `service.rs`)을 추가했습니다. Tailscale Funnel은 `443`(기본값), `8443`, `10000` 포트를 지원하고, Tailscale Serve는 `443`, `8443`, `10000` 또는 임의의 사용자 지정 포트(`1–65535`)를 지원합니다. 다른 포트에 영향을 주지 않고 `--https=<port>` 시작/중지 및 포트별 배타성 검사를 관리하며, 기존에 일치하는 `tailscale serve` 매핑을 재사용합니다(`:443` 생략, 사용자 지정 포트는 `:port` 유지).
+  - **양방향 노출 방지 가드**: `Tailscale Funnel` 모드에서는 선택한 포트에 일치하는 기존 `tailscale serve` 규칙이 있더라도 공개 Funnel로 자동 승격하지 않고 공급자 전환을 안내합니다. 반대로 `Tailscale Serve` 모드에서도 공개 Funnel이 활성화된 포트는 인수하지 않습니다.
+  - **연결** 페이지에 HTTPS 포트 선택기, 상시 표시 공급자 설명, Tailnet 전용 연결 안내 카드(MagicDNS / HTTPS Certificates 툴팁 및 Tailscale DNS 콘솔 바로가기 포함)를 추가하고, 개요·설정 안내·상태 확인 전반에 Tailnet 현지화 문구를 반영했습니다(`zh-CN` / `en` / `ja`).
+
+### 보안 및 안정성
+- **난독화 플래그 및 다운로드 크래들에 대한 명령 승인 강화**([#15](https://github.com/Aenvo/MuseLink/pull/15), [@KammyAugust11](https://github.com/KammyAugust11) 기여): 명령 승인이 PowerShell `-EncodedCommand` 접두사 축약형과 인라인 다운로드-실행(download cradle) 패턴을 탐지하여 세션 허용 대신 항상 일회성 확인을 요구합니다.
+  - `-ec` 및 더 긴 `-EncodedCommand` 접두사(`-enc`, `-enco` 등)는 전역적으로 일치시키고, 짧은 접두사(`-e`, `-en`)는 `powershell` / `pwsh` 호출로 한정하여 `pip install -e .`, `rg -e`, `node -e` 같은 일반 개발자 명령이 오탐되지 않도록 했습니다.
+  - 현지화된 승인 대화상자 라벨(`zh-CN` / `en` / `ja`)과 함께 `download_cradle` 위험 태그를 추가하여 `Net.WebClient`(`DownloadString` / `DownloadData` / `DownloadFile`) 및 `Invoke-WebRequest` / `iwr` / `Invoke-RestMethod` / `irm` / `curl` / `wget`이 `iex`와 결합되거나 인터프리터로 파이프되는 패턴을 탐지하되 단순 파일 다운로드는 기존대로 유지합니다.
+- **명령 실행 자식 프로세스에서 자격 증명 유사 환경 변수 제거**([#14](https://github.com/Aenvo/MuseLink/pull/14), [@KammyAugust11](https://github.com/KammyAugust11) 기여): 샌드박스 자식 프로세스 환경 블록을 구성할 때 주요 서드파티 토큰 및 비밀 환경 변수를 자동으로 제거하여 에이전트가 실행한 명령이 호스트 자격 증명을 읽지 못하도록 합니다.
+  - 플랫폼 독립적인 `core/env_scrub.rs`를 추가하여 `sandbox.rs`의 `build_clean_env`에 연결했으며, 값을 읽거나 기록하지 않고 대소문자를 구분하지 않는 정확한 변수 목록(`GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `OPENAI_API_KEY` 등)과 민감 부분 문자열(`TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `APIKEY`, `PRIVATE_KEY`, `ACCESS_KEY`, `CREDENTIAL`)을 필터링합니다. `PATH`, `SystemRoot`, `TEMP` 등 필수 변수는 그대로 유지됩니다.
+- **릴리스 아티팩트 빌드 출처 증명(Build provenance attestation)**([#16](https://github.com/Aenvo/MuseLink/pull/16), [@KammyAugust11](https://github.com/KammyAugust11) 기여): 릴리스 워크플로가 Windows / Linux / macOS 릴리스 자산에 대해 GitHub 빌드 출처 증명을 생성하므로, 사용자가 `gh attestation verify`로 다운로드한 바이너리가 이 저장소의 소스에서 GitHub Actions로 빌드되었으며 변조되지 않았음을 검증할 수 있습니다.
+
+## [v0.3.2] - 2026-11-28
+
+### 개선 및 추가됨
+- **첫 실행 시 시스템 언어 자동 감지(기본값 영어)**: MuseLink를 처음 실행하면 OS 언어를 자동으로 감지하며(중국어 로캘은 간체 중국어, 일본어는 일본어, 그 외 로캘은 영어 기본값), **설정 → 일반**에서 언어를 수동 변경하면 해당 선택이 고정됩니다.
+  - **네이티브 크로스 플랫폼 로캘 감지**: Windows에서는 `GetUserPreferredUILanguages` / `GetUserDefaultLocaleName`, macOS에서는 `NSLocale.preferredLanguages`(셸 `LANG` 없이 Finder/Dock에서 실행할 때도 안정 동작), Linux에서는 POSIX / GNU gettext 우선순위(`LC_ALL` → `LC_MESSAGES` → `LANG`, `C`/`POSIX`가 아닐 때 `LANGUAGE` 포함)를 사용합니다.
+  - **깔끔한 초기 실행 상태 및 영어 기본값**: 환경설정이 저장되기 전까지 자동 감지된 언어를 메모리에만 유지하여 `fresh_setup` 온보딩 흐름을 보존하며, 메인 창 제목, HTML `lang`, 스냅샷 이전 프런트엔드 폴백 및 Windows NSIS 설치 프로그램 폴백 언어를 영어로 통일했습니다.
+- **앱 내 계층형 변경 로그 보기 및 네이티브 일본어 변경 로그**: 앱 내 **정보 → 변경 로그 / 릴리스 노트** 대화상자가 기본적으로 간결한 핵심 요약을 표시하고 버전별 상세 토글로 기술 세부 사항을 펼칠 수 있게 되었으며, 일본어 UI에서 네이티브 일본어 변경 로그를 바로 표시합니다.
+  - `CHANGELOG.ja.md`를 추가하여 일본어 앱 내 대화상자와 GitHub 링크가 영어로 폴백되지 않도록 했습니다.
+  - CI 및 릴리스 워크플로를 개선하여 모든 `CHANGELOG*.md`와 `README*.md` 로캘을 자동 탐색하고, 언어 간 버전 동기화를 검증하며, 새 언어가 추가될 때 다국어 GitHub Release 노트를 자동으로 조립하도록 했습니다.
+
+### 보안 및 안정성
+- **레거시 `/api` 호환성을 설정 → 호환성의 선택적 활성화(opt-in)로 전환**([#10](https://github.com/Aenvo/MuseLink/pull/10), [@KammyAugust11](https://github.com/KammyAugust11) 기여): 신규 설치 및 이미 `/agent/v1`을 사용하는 환경에서는 공개 토큰 노출을 줄이기 위해 레거시 `/api/*` 라우트를 기본적으로 비활성화(404)하며, 순수 레거시 File Bridge 사용자는 업그레이드 시 호환성이 자동 유지됩니다.
+  - **대상별 업그레이드 마이그레이션 및 깔끔한 신규 설치**: `desktop-state.json`에 `legacy_api_enabled`가 설정되지 않은 경우, `desktop-state.json`을 미리 생성하지 않고 순수 레거시 구성(`agent-token` 없이 기존 `config.json` + `token` 존재)만 자동으로 활성 상태를 유지합니다. 신규 폴더 모드 설치는 더 이상 레거시 `config.json`이나 `token` 파일을 생성하지 않습니다.
+  - **설정 → 호환성 제어 및 수명 주기**: **설정 → 호환성**에 선택적 토글(기존 레거시 구성 또는 저장된 폴더 모드 권한으로 제한되며 전체 드라이브 모드로 확장되지 않음)과 레거시 파일 토큰 교체 및 폴더 열기 기능을 추가했습니다. 비활성화해도 로컬 토큰 파일은 유지되며, 활성화된 인터페이스가 남지 않으면 연결이 자동으로 일시 중지됩니다.
+  - **인터페이스별 프로브, 속도 제한 및 통계**: 비활성화된 `/api/*` 라우트는 미인증 속도 제한을 유지하면서 인증 전에 404를 반환하여 파일 활동 통계를 오염시키지 않습니다. 내장 소유권 프로브는 에이전트 토큰이 존재할 때 `/agent/v1/roots` JSON을 검증하며, 레거시 작업 인수 시 레거시 `/api`를 자동 활성화(롤백 시 복원)합니다.
+- **기본 자격 증명 보호 범위 확대**([#9](https://github.com/Aenvo/MuseLink/pull/9), [@KammyAugust11](https://github.com/KammyAugust11) 기여): 전체 디스크 또는 홈 폴더 권한을 부여한 경우에도 주요 클라우드/컨테이너 자격 증명 폴더와 브라우저 로그인 저장소에 대한 기본 읽기·검색·쓰기 보호를 추가했습니다.
+  - `.npmrc` 및 `.pypirc`를 쓰기 전용 보호에서 전체 보호로 상향하고, `.docker`, `.kube`, `.azure`, gcloud 자격 증명 디렉터리를 추가했습니다.
+  - 플랫폼별 브라우저 자격 증명 저장소 보호를 추가했습니다: Windows(Chrome / Edge `User Data`, Firefox `Profiles`), macOS(기존 `~/Library/Keychains`와 함께 Application Support 하위 Chrome / Edge / Firefox), Linux(`google-chrome` / `chromium` / `microsoft-edge`, `.mozilla/firefox`).
+
+## [v0.3.1] - 2026-11-27
+
+### 수정 및 크로스 플랫폼 대응
+- **모든 플랫폼에서 "전용 토큰 복사" 실패 문제 수정**([#12](https://github.com/Aenvo/MuseLink/pull/12)): macOS 네이티브 시크릿 클립보드 지원, Linux 시스템 클립보드 도구 연동, Windows 경합 재시도 및 실행 가능한 실패 진단 안내를 구현했습니다.
+  - **네이티브 macOS 시크릿 페이스트보드**: AppKit `NSPasteboard`에 `org.nspasteboard.ConcealedType`, `org.nspasteboard.TransientType`, `CurrentHostOnly`를 설정하여 자격 증명이 클립보드 관리자나 Universal Clipboard 동기화에 노출되지 않도록 했습니다.
+  - **Linux 클립보드 지원**: 명령줄에 토큰을 노출하지 않고 `wl-copy`, `xclip` 또는 `xsel`의 stdin으로 전달하며, stdio를 분리하여 백그라운드 클립보드 데몬이 멈추지 않도록 했습니다.
+  - **Windows 클립보드 재시도 및 개인정보 보호 플래그**: 일시적 경합을 완화하기 위해 `OpenClipboard` 주변에 짧은 백오프 재시도를 추가하고 4바이트 `DWORD(0)` 마커(`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, `CanUploadClipboardData`)를 표준화했습니다.
+  - **실행 가능한 실패 진단**: **토큰 파일 위치 열기** 폴백을 유지하면서 설정 안내와 연결 카드에 현지화된 실패 원인(ZH/EN/JA)을 표시하도록 했습니다.
+- **macOS / Linux "로컬 드라이브 관리(전체 접근)"에서 Desktop 및 모든 요청이 HTTP 403을 반환하던 문제 수정**([#12](https://github.com/Aenvo/MuseLink/pull/12)): 시스템 루트(`/`) 탐색, Unix 민감 경로 보호 및 macOS 개인정보 보호 안내를 추가했습니다.
+  - **Unix 로컬 루트 탐색 및 검증**: macOS와 Linux에서 `root` -> `/`를 노출하는 `fixed_local_roots()`를 구현하고, 디스크 별칭 검증 및 디스크 선택 UI(`System root (/)`)를 업데이트했으며, 빈 루트 맵에서 안전하게 실패하도록 하여 빈 `/agent/v1/roots`와 `/agent/v1/locations/desktop` HTTP 403 문제를 해결했습니다.
+  - **macOS / Linux 민감 경로 보호 및 안전한 검색 제외**: macOS `~/Library/Keychains` 전체 보호와 시스템 디렉터리, 자동 시작 경로(`~/Library/LaunchAgents`, `~/.config/autostart`), 로그인 셸 프로필(`.zprofile`, `.zshenv`, `.bash_profile`), `.app` 번들의 기본 쓰기 보호를 추가했습니다. 직접 읽기는 차단하지 않으면서 macOS `/System`, `/Library`, `/Applications`, `/usr`, `/bin`, `/sbin`, `/private`, `~/Library`(지연된 iCloud / 앱 컨테이너 TCC 프롬프트 폭주 방지), 사진 보관함, `/dev`, 비로컬 `/Volumes/*` 마운트(및 Linux `/proc`, `/sys`, `/dev`, `/run`)를 백그라운드 스캔에서 제외했습니다.
+  - **macOS 개인정보 보호 권한(TCC) UX 및 API 오류 명확화**: 재귀 인덱스 전에 데스크톱, 문서, 다운로드 폴더 권한을 사전 요청하고, macOS용 원클릭 **전체 디스크 접근 권한 설정 열기** 버튼을 추가했으며, 3개 언어의 데스크톱 문구를 플랫폼 중립적으로 정비하고 OS `PermissionDenied` 오류를 명확한 HTTP 403 응답으로 매핑했습니다.
+- **README의 Windows 샌드박스 경계 문구 수정 및 3개 언어 메타데이터 동기화**([#11](https://github.com/Aenvo/MuseLink/pull/11), [@KammyAugust11](https://github.com/KammyAugust11) 기여): README 전반의 샌드박스 타임아웃 적용과 `Everyone` / `RESTRICTED` SID 쓰기 범위 설명을 명확히 하고, 3개 언어 헤더, 플랫폼 배지 및 패키지 메타데이터를 일치시켰습니다.
+
+## [v0.3.0] - 2026-11-27
+
+### 추가됨
+- **앱 내 자동 업데이터 및 동기화 변경 로그 대화상자**: 시작 시 백그라운드 확인, 서명된 원클릭 업데이트(Windows 설치 프로그램 및 Linux AppImage) 및 앱 내 동기화 릴리스 노트를 지원합니다.
+  - **확인 및 재시작 업데이트**: 정적 GitHub Releases `latest.json` 매니페스트와 컴파일 시점 고정 Minisign 공개 키(속도 제한이 있는 REST API 미사용)를 사용합니다. 연결을 유지한 채 오른쪽 하단에 닫을 수 있는 업데이트 카드와 실시간 녹색 진행률 표시줄을 보여 주며, 재시작 전 서비스(Windows `Everything.exe` 포함)를 깔끔하게 중지합니다. 포터블 Windows, Linux `.deb`, macOS/소스 빌드도 동일한 매니페스트를 통해 알림, 릴리스 노트 및 직접 다운로드 링크를 제공합니다.
+  - **앱 내 변경 로그 모달**: **정보** 탭 작업을 **변경 로그**, **GitHub**, **업데이트 확인**으로 개편했으며, 내장 노트를 즉시 렌더링하고 GitHub에서 백그라운드로 동기화하며 UI 언어를 따르고 GitHub으로 바로 연결됩니다.
+  - **크로스 플랫폼 자동 릴리스 워크플로**: `v*` 태그 시 3개 플랫폼을 병렬로 빌드·검증하고 `latest.json`과 `SHA256SUMS.txt`를 게시하는 `.github/workflows/release.yml`과 `generate-updater-manifest.ps1`을 추가했습니다.
+- **Linux 및 macOS(Apple Silicon 및 Intel) 지원**([#3](https://github.com/Aenvo/MuseLink/pull/3), [#7](https://github.com/Aenvo/MuseLink/pull/7), [@eightman999](https://github.com/eightman999) 기여; [#6](https://github.com/Aenvo/MuseLink/issues/6) 해결): 전체 파일 API와 Tailscale / Cloudflare 터널 구성을 3대 데스크톱 플랫폼 모두에서 사전 빌드 패키지로 실행할 수 있습니다.
+  - **Linux 지원**: 파일 API(`search` / `list` / `read` / `write` / `mkdir`)와 터널 구성을 서명된 AppImage 및 `.deb` 패키지로 제공합니다. 샌드박스 명령 실행은 Windows 전용으로 유지됩니다.
+  - **macOS 지원**: Universal `.dmg` 및 `.app.zip` 패키지를 제공하며 `Tailscale.app` 및 Homebrew 설치 경로를 자동 탐색합니다. 패키지는 ad-hoc 서명되며 공증되지 않았으므로 첫 실행 시 **시스템 설정 → 개인정보 보호 및 보안**에서 허용해야 하며, 명령 실행은 Windows 전용으로 유지됩니다.
+- **일본어(`ja`) 현지화**([#8](https://github.com/Aenvo/MuseLink/pull/8), [@eightman999](https://github.com/eightman999) 기여): 완전한 일본어 UI, 시스템 트레이, Muse 연결 안내 및 일본어 README를 추가했으며 **설정 → 일반**에서 선택할 수 있습니다.
+
+## [v0.2.2] - 2026-11-27
+
+### 개선 및 추가됨
+- **파일 읽기 한도 상향, 청크 읽기 및 원시 바이너리 스트리밍**([#4](https://github.com/Aenvo/MuseLink/issues/4) 해결): 전체 파일 읽기 한도를 10 MiB로 상향하고, 대용량 파일 및 고해상도 이미지를 위한 청크 다운로드와 무오버헤드 바이너리 다운로드를 추가했습니다.
+  - **10 MiB 전체 파일 JSON 한도**: 쓰기 한도와 일치시켜 기존 커넥터가 프롬프트 변경 없이 큰 사진을 읽을 수 있으며, 한도 초과 파일은 청크 및 `raw` 힌트와 함께 HTTP `413`을 반환합니다(레거시 `/api/read`는 2 MiB 호환성 유지).
+  - **`offset` / `limit` 기반 청크 읽기(전체 크기 상한 없음)**: 검증된 OS 핸들에서 직접 탐색·읽기(JSON 기본 2 MiB, 최대 4 MiB)를 수행하고 `etag`를 반환하며 `if_match` / `If-Match`를 검증합니다(동시 편집 시 HTTP `409` 반환).
+  - **원시 바이너리 스트리밍(`raw=1`)**: 33% Base64 오버헤드 없이 감지된 `Content-Type`으로 원시 바이트를 스트리밍하며(터널 환경에서 약 40% 더 빠름, 요청당 최대 32 MiB, `offset`/`limit` 조합 가능), `ETag` 및 `X-File-*` 헤더를 노출합니다.
+  - **Muse 연결 안내 업데이트**: 바이너리/이미지 파일에 `raw=1`을 우선 사용하고 일시적 끊김 시 개별 청크를 재시도하도록 안내를 갱신했습니다.
+
+## [v0.2.1] - 2026-11-25
+
+### 개선 및 추가됨
+- **전체 UI/UX 개편 및 정보 구조 재정비**: 시각적 완성도를 통일하고 연결, 파일 접근, 로그 및 설정 페이지를 간소화했습니다.
+  - **컴포넌트 다듬기**: 활성 `Switch` 트랙을 `#48C52C` 녹색과 흰색 썸으로 업데이트하고, `Input`, `Select`, 엔드포인트 박스를 투명 외곽선 스타일로 통일했으며, 로그 인라인 검색 아이콘과 위험 작업용 시맨틱 레드 색상을 적용했습니다.
+  - **연결 및 설정 안내 개편**: 상단 전용 **설정 안내** 카드, 인라인 **장치** 행, 연결 페이지로 이동한 **Muse 연결 안내**, 온보딩 3단계의 나란히 배치된 복사 작업을 추가했습니다.
+  - **집중형 파일 접근 및 로그**: **권한 저장** 버튼을 카드 헤더로 이동하고, 시간 범위 필터를 단일 기본 필터 바로 통합했으며, 단일 **동기화 일시 중지 / 동기화 재개** 토글을 제공합니다.
+  - **설정을 일반과 데이터로 재구성**: 로컬 데이터, 파일 인덱스, 로그 및 토큰 유지 관리 기능을 **데이터** 하위로 통합했습니다.
+  - **시작 및 트레이 동작 개선**: 자동 시작은 기본 비활성화이며 `--autostart` 시 트레이로 최소화되어 시작합니다. 수동 실행 시 항상 메인 창을 열며, 설정 가능한 **닫을 때 트레이로 최소화**(기본 활성화) 옵션을 추가했습니다.
+- **명령 승인 및 실행을 위한 실시간 롱 폴링**: 승인, 거부 및 완료 시 채팅에서 수동으로 답장하지 않아도 즉시 깨어나 결과를 전달합니다.
+  - `GET /agent/v1/exec/{job_id}`에 `?wait_ms=`(기본 `0`, 상한 `25000` ms, 권장 `20000` ms)를 추가하여 요청 슬롯이나 잠금을 점유하지 않고 비동기 대기하도록 했습니다.
+  - `expired`/`denied` 처리 및 폴링 상한을 포함한 지속 폴링 안내로 Muse 연결 지침을 갱신하고, 카운트다운이 0에 도달하면 승인 버튼을 비활성화합니다.
+- **필터링 가능한 로그 내보내기 및 로그 폴더 바로가기**: 범위, 결과, 시간 범위 및 키워드로 마스킹된 로그를 `JSONL` 또는 `CSV`로 내보내거나 순환 로그 디렉터리를 바로 열 수 있습니다.
+  - **설정 → 데이터 → 로그 데이터**에서 **로그 지우기**, **로그 내보내기**(UTF-8 BOM + 중복 토큰 마스킹), **폴더 열기**(10 MiB 순환 로그)를 제공합니다.
+- **Cloudflare 퀵 터널 제거 및 MIT 라이선스 추가**: 터널 지원을 Tailscale Funnel과 Cloudflare 지정 터널에 집중했습니다.
+  - 레거시 `cloudflare_quick` 설정은 자동으로 Tailscale Funnel로 폴백되며, 저장소 루트 [LICENSE](LICENSE)(MIT)를 추가하여 매니페스트, README 및 릴리스 패키지에 동기화했습니다.
+
+### 수정됨
+- **분리된 손자 프로세스가 stdio 파이프를 점유할 때 작업이 `running` 상태로 멈추는 문제 수정**: 주 명령이 종료된 직후 작업별 Windows `JobObject`를 종료하여 상속된 파이프 핸들이 EOF를 무기한 차단하지 않도록 했습니다.
+
+## [v0.2.0] - 2026-11-25
+
+### 추가됨
+- **제어된 로컬 명령 실행(Windows, 기본 비활성화)**: 쓰기 제한 샌드박스와 로컬 승인 대화상자 아래에서 Muse가 승인된 프로젝트 하위 폴더 내에서 개발자 도구와 제어된 셸을 실행할 수 있습니다.
+  - **파일 접근 → Muse 파일 도구**에 위험 확인 절차가 포함된 토글을 추가하여 `/agent/v1/exec`, 상태 폴링 및 취소를 제공합니다(드라이브 루트 단독 지정은 거부).
+  - **작업 공간별 Windows 쓰기 제한 샌드박스**: `CreateRestrictedToken(WRITE_RESTRICTED)`과 정규화된 작업 공간별 SHA-256 파생 SID를 결합하여 쓰기가 프로젝트 하위 폴더와 격리된 작업 임시 디렉터리 안에 머물도록 하며, `JobObject` 메모리/프로세스/타임아웃 제한 및 fail-closed 보장과 함께 적용합니다.
+  - **3단계 위험 모델 및 자동 승격 승인 대화상자**: 읽기 전용 및 표준 빌드/테스트 명령은 자동 실행되며, 최초 셸 사용, 의존성 변경 또는 `git push`는 120초 승인 대화상자(**한 번 허용** 또는 프로젝트당 4시간 세션 허용)를 표시합니다. 민감 경로, `..`, 강제 푸시, 재귀 삭제, 관리자 도구, 난독화 스크립트 및 `unsandboxed` 요청은 항상 단일 확인을 요구합니다.
+- **장치 이름 지정 및 이름 변경 수신 확인**([#1](https://github.com/Aenvo/MuseLink/pull/1)): **연결**에서 고유한 장치 이름을 설정하고 복사 가능한 이름 변경 안내와 Muse 확인 영수증을 받을 수 있습니다.
+- **실행 로그 필터 및 앱 내 변경 로그 버튼**: **명령 실행** 로그 필터와 **정보** 탭의 **변경 로그** 버튼을 추가했습니다.
+
+### 보안 및 안정성
+- **핸들 검증 파일 작업 및 다층 민감 경로 보호**([#2](https://github.com/Aenvo/MuseLink/pull/2)): 읽기와 원자적 쓰기가 열린 OS 핸들을 통해 실제 객체 경로를 검증하여 심볼릭 링크/정션 탈출 및 TOCTOU 교체를 차단하며, 자격 증명과 시스템 경로를 기본적으로 보호합니다.
+  - `~/.muse-bridge`, `~/.ssh`, `~/.aws`, `~/.gnupg`를 기본 제외하고 시스템 폴더, 시작 프로그램, 셸 프로필, `.gitconfig` 및 앱 디렉터리를 쓰기 보호합니다.
+  - 관리형 `Everything.exe`, `cloudflared` 및 명령 자식 프로세스를 Windows `JobObject`에 연결하여 프로세스 트리를 깔끔하게 정리합니다.
+  - 로그에서 `mfa_` 토큰을 마스킹하고, 폴더/드라이브 모드 전환 시 권한을 유지하며, 10 MiB Base64 쓰기 상한을 적용하고, CSP를 강화하며, `RUSTSEC-2026-0592` 대응을 위해 `url`을 업데이트하고, 실행이 꺼져 있을 때 HTTP 403 `exec_disabled`를 반환합니다.
+
+### 엔지니어링 및 CI
+- **Windows GitHub Actions CI 추가**: 포맷 검사, 프런트엔드 빌드, Rust 단위 테스트, 심볼릭 링크/정션 탈출 검사 및 실제 Windows 커널 샌드박스 테스트를 포함합니다.
+
+## [v0.1.0] - 2026-11-24
+
+### 최초 릴리스
+- **안내형 설정 및 파일 권한**: 특정 폴더 또는 로컬 고정 드라이브를 승인하고 백그라운드 Everything 파일명 인덱스 및 수동 재구축을 지원합니다.
+- **전용 Muse 토큰 및 파일 API**: 검색, 목록 조회, 읽기, 쓰기, 폴더 생성을 포괄하는 별도의 `/agent/v1` 엔드포인트와 `agent-token` 수명 주기(발급, 복사, 위치 열기, 교체, 폐기)를 제공합니다.
+- **공개 터널, 트레이 제어 및 Windows 패키지**: 기본 Tailscale Funnel(및 Cloudflare 터널), 트레이 제어, 접근 로그, 영어/간체 중국어 UI 및 포터블 ZIP / NSIS 패키지를 제공합니다.

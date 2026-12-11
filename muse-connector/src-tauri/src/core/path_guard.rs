@@ -14,7 +14,14 @@ pub const ERR_UNKNOWN_ROOT: &str = "unknown root";
 pub const ERR_ABSOLUTE: &str = "path must be relative";
 pub const ERR_INVALID: &str = "invalid path";
 pub const ERR_ESCAPE: &str = "path escapes root";
+pub const ERR_ROOT_UNAVAILABLE: &str = "network folder is currently offline or unreachable";
 
+/// Longest accepted relative path in bytes. Windows caps a full path at 32,767
+/// UTF-16 units and Unix at a few kilobytes, so anything longer can never name
+/// a real object and is only useful for inflating logs and memory.
+pub const MAX_RELATIVE_PATH_BYTES: usize = 32 * 1024;
+
+#[cfg(windows)]
 const RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -23,6 +30,7 @@ const RESERVED: &[&str] = &[
 pub(crate) struct Resolved {
     pub(crate) root: PathBuf,
     pub(crate) path: PathBuf,
+    #[allow(dead_code)]
     pub(crate) requested_root: PathBuf,
     pub(crate) requested_relative: PathBuf,
     pub(crate) reject_reparse: bool,
@@ -34,68 +42,98 @@ pub(crate) fn resolve(
     rel: &str,
 ) -> Result<Resolved, &'static str> {
     let base = roots.get(root_name).ok_or(ERR_UNKNOWN_ROOT)?;
+    if rel.len() > MAX_RELATIVE_PATH_BYTES {
+        return Err(ERR_INVALID);
+    }
 
     // 绝对路径检测（对齐 Windows ntpath.isabs 的判定面）
     let b = rel.as_bytes();
-    if b.first() == Some(&b'/') || b.first() == Some(&b'\\') {
+    if b.first() == Some(&b'/') {
         return Err(ERR_ABSOLUTE);
     }
-    if b.len() >= 2 && b[1] == b':' {
-        return Err(ERR_ABSOLUTE); // 盘符（含 UNC 的 \\.\ 与 \\server\ 形式由首字符反斜杠覆盖）
+    #[cfg(windows)]
+    if b.first() == Some(&b'\\') || (b.len() >= 2 && b[1] == b':') {
+        return Err(ERR_ABSOLUTE); // drive-letter and UNC forms are covered by the leading-backslash check (i18n-allow: comment only)
     }
     if rel.contains('\0') {
         return Err(ERR_INVALID);
     }
 
+    #[cfg(windows)]
+    let parts: Vec<&str> = rel.split(['/', '\\']).collect();
+    #[cfg(not(windows))]
+    let parts: Vec<&str> = rel.split('/').collect();
+
     // 预扫描一：`..` 深度。逃出根 → "path escapes root"（错误串与 Python 实测一致）；
     // 落回根内的 `..` 在组件检查中拒绝（Python 经 realpath 允许 —— 有意收紧为 invalid path）。
     let mut depth: i64 = 0;
-    for comp in rel.split(['/', '\\']) {
-        if comp == ".." {
+    for comp in &parts {
+        if *comp == ".." {
             depth -= 1;
             if depth < 0 {
                 return Err(ERR_ESCAPE);
             }
-        } else if !comp.is_empty() && comp != "." {
+        } else if !comp.is_empty() && *comp != "." {
             depth += 1;
         }
     }
 
     // 组件级预检（修复三缺陷的核心）
     let mut clean: Vec<&str> = Vec::new();
-    for comp in rel.split(['/', '\\']) {
-        if comp.is_empty() || comp == "." {
+    for comp in &parts {
+        if comp.is_empty() || *comp == "." {
             continue;
         }
-        if comp == ".." {
+        if *comp == ".." {
             // Python 允许"落回根内"的 ..；此处一律拒绝 —— 消灭整类穿越，属有意收紧
             return Err(ERR_INVALID);
         }
+        #[cfg(windows)]
         if comp.contains(':') {
             // ADS 数据流 / 设备命名空间 / 残余盘符
             return Err(ERR_INVALID);
         }
+        #[cfg(windows)]
         if comp.ends_with('.') || comp.ends_with(' ') {
             // Win32 剥离尾部点与空格：既造成别名（a.txt. == a.txt），也包含 "..." 穿越
             return Err(ERR_INVALID);
         }
         // 保留设备名（CON、CON.txt 等同形变体）
-        let stem = comp.split('.').next().unwrap_or(comp).to_ascii_uppercase();
-        if RESERVED.contains(&stem.as_str()) {
-            return Err(ERR_INVALID);
+        #[cfg(windows)]
+        {
+            let stem = comp.split('.').next().unwrap_or(comp).to_ascii_uppercase();
+            if RESERVED.contains(&stem.as_str()) {
+                return Err(ERR_INVALID);
+            }
         }
-        clean.push(comp);
+        clean.push(*comp);
     }
 
     let requested_relative: PathBuf = clean.into_iter().collect();
     let target = base.join(&requested_relative);
 
     // 白名单判定：canonicalize 消解 junction/符号链接/剩余 .. 后必须仍在根内。
-    // base 在 config 加载时已 ensure_roots，此处仍容忍竞态导致的失败。
-    let base_canon = std::fs::canonicalize(base).map_err(|_| ERR_INVALID)?;
-    let target_canon = canonical_non_strict(&target).map_err(|_| ERR_INVALID)?;
+    // base 在 config 加载时已 ensure_roots，此处仍容忍竞态或网络共享离线导致的失败。
+    let base_canon = std::fs::canonicalize(base).map_err(|_| {
+        if super::access::is_network_path(base) {
+            ERR_ROOT_UNAVAILABLE
+        } else {
+            ERR_INVALID
+        }
+    })?;
+    let target_canon = canonical_non_strict(&target).map_err(|_| {
+        if super::access::is_network_path(base) {
+            ERR_ROOT_UNAVAILABLE
+        } else {
+            ERR_INVALID
+        }
+    })?;
 
-    if target_canon == base_canon || target_canon.starts_with(&base_canon) {
+    if target_canon == base_canon
+        || target_canon.starts_with(&base_canon)
+        || (super::access::is_network_path(base)
+            && super::access::protected_path(&target_canon, std::slice::from_ref(&base_canon)))
+    {
         Ok(Resolved {
             root: base_canon,
             path: target_canon,

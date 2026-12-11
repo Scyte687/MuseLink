@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use super::access::{canonicalize_direct, is_reparse, protected_path, reject_reparse_ancestors};
+use super::access::{
+    canonicalize_direct, is_network_path, is_reparse, protected_path, reject_network_root_reparse,
+    reject_reparse_ancestors,
+};
 
 const INDEX_VERSION: u32 = 1;
 const DEFAULT_RESULTS: usize = 30;
@@ -86,13 +89,38 @@ pub enum SearchError {
 impl fmt::Display for SearchError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::Invalid => "搜索参数无效",
-            Self::Cancelled => "搜索已取消",
-            Self::Busy => "搜索正在处理，请稍后重试",
-            Self::CursorExpired => "搜索结果已更新，请重新查询",
-            Self::IndexCleared => "本机索引已清除，请在文件权限中重新建立索引",
+            Self::Invalid => crate::profile::msg(
+                "搜索参数无效",
+                "Invalid search parameters",
+                "検索パラメータが無効です",
+                "검색 매개변수가 올바르지 않습니다",
+            ),
+            Self::Cancelled => crate::profile::msg(
+                "搜索已取消",
+                "The search was cancelled",
+                "検索はキャンセルされました",
+                "검색이 취소되었습니다",
+            ),
+            Self::Busy => crate::profile::msg(
+                "搜索正在处理，请稍后重试",
+                "A search is in progress; try again later",
+                "検索処理中です。しばらくしてから再試行してください",
+                "검색을 처리 중입니다. 잠시 후 다시 시도하세요",
+            ),
+            Self::CursorExpired => crate::profile::msg(
+                "搜索结果已更新，请重新查询",
+                "The search results changed; run the query again",
+                "検索結果が更新されました。もう一度検索してください",
+                "검색 결과가 변경되었습니다. 다시 검색하세요",
+            ),
+            Self::IndexCleared => crate::profile::msg(
+                "本机索引已清除，请在文件权限中重新建立索引",
+                "The local index was cleared; rebuild it in File Permissions",
+                "ローカルインデックスが消去されました。「ファイル権限」でインデックスを再作成してください",
+                "로컬 인덱스가 지워졌습니다. 파일 권한에서 인덱스를 다시 만드세요",
+            ),
         };
-        formatter.write_str(message)
+        formatter.write_str(&message)
     }
 }
 
@@ -224,7 +252,12 @@ impl Scan {
                 self.active_root = root;
                 let path = &scope.roots[root].1;
                 if scope.allowed(path) {
-                    if reject_reparse_ancestors(path).is_ok() {
+                    let reparse_ok = if is_network_path(path) {
+                        reject_network_root_reparse(path).is_ok()
+                    } else {
+                        reject_reparse_ancestors(path).is_ok()
+                    };
+                    if reparse_ok {
                         self.open_directory(path);
                     } else {
                         self.incomplete_roots.insert(root);
@@ -261,10 +294,23 @@ impl Scan {
             } else {
                 continue;
             };
+            let root_path = &scope.roots[self.active_root].1;
             let relative = path
-                .strip_prefix(&scope.roots[self.active_root].1)
+                .strip_prefix(root_path)
                 .ok()
-                .and_then(relative_name);
+                .and_then(relative_name)
+                .or_else(|| {
+                    (is_network_path(root_path)
+                        && protected_path(&path, std::slice::from_ref(root_path)))
+                    .then(|| {
+                        let tail: PathBuf = path
+                            .components()
+                            .skip(root_path.components().count())
+                            .collect();
+                        relative_name(&tail)
+                    })
+                    .flatten()
+                });
             let Some(relative) = relative else {
                 self.incomplete_roots.insert(self.active_root);
                 continue;
@@ -475,6 +521,10 @@ struct DirectoryWatch(std::mem::ManuallyDrop<std::os::windows::io::OwnedHandle>)
 #[cfg(windows)]
 impl DirectoryWatch {
     fn new(path: &Path) -> Option<Self> {
+        // Never hold persistent SMB change-notification handles on network shares.
+        if is_network_path(path) {
+            return None;
+        }
         use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
         use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
         let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -526,11 +576,11 @@ pub struct SearchIndex {
     cache_write: Mutex<()>,
     state: Mutex<State>,
     dirty: AtomicBool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     external_pages: Mutex<VecDeque<ExternalCursor>>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct ExternalCursor {
     token: String,
     signature: u64,
@@ -555,14 +605,14 @@ impl SearchIndex {
             cache_write: Mutex::new(()),
             state: Mutex::new(State::default()),
             dirty: AtomicBool::new(false),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             external_pages: Mutex::new(VecDeque::new()),
         }
     }
 
     pub fn mark_dirty(&self) {
         self.dirty.store(true, AtomicOrdering::Release);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.external_pages.lock().unwrap().clear();
     }
 
@@ -686,6 +736,145 @@ impl SearchIndex {
             if !add_hit(&mut output, hit, query.limit, &mut bytes) {
                 if !scanning {
                     let token = format!("ev-{}", super::token::generate());
+                    let mut pages = self.external_pages.lock().unwrap();
+                    pages.retain(|page| page.expires > now);
+                    if pages.len() >= 16 {
+                        pages.pop_front();
+                    }
+                    pages.push_back(ExternalCursor {
+                        token: token.clone(),
+                        signature,
+                        scope,
+                        entries: entries.clone(),
+                        position: index,
+                        covered,
+                        backend,
+                        expires: now + CURSOR_TTL,
+                    });
+                    output.next_cursor = Some(token);
+                }
+                break;
+            }
+        }
+        check_cancel(cancel)?;
+        Ok(Some(output))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn search_spotlight(
+        &self,
+        engine: &super::spotlight::Spotlight,
+        roots: &BTreeMap<String, PathBuf>,
+        authorized_roots: &[PathBuf],
+        excluded: &[PathBuf],
+        request: &SearchRequest,
+        cancel: &AtomicBool,
+        allows: &impl Fn(&str, &str) -> bool,
+    ) -> Result<Option<SearchResponse>, SearchError> {
+        check_cancel(cancel)?;
+        let scope = Arc::new(Scope::new(roots, excluded)?);
+        let query = Query::new(request, &scope)?;
+        let signature = query.signature();
+        let now = Instant::now();
+        let (entries, position, covered, scanning, backend) = if let Some(cursor) = &request.cursor
+        {
+            if !cursor.starts_with("sp-") {
+                return Ok(None);
+            }
+            let pages = self.external_pages.lock().unwrap();
+            let page = pages
+                .iter()
+                .find(|page| {
+                    page.token == *cursor
+                        && page.signature == signature
+                        && page.scope == scope
+                        && page.expires > now
+                })
+                .ok_or(SearchError::CursorExpired)?;
+            (
+                page.entries.clone(),
+                page.position,
+                page.covered,
+                false,
+                page.backend,
+            )
+        } else {
+            if request.refresh {
+                engine.clear_cache();
+            }
+            let roots: Vec<_> = roots.values().cloned().collect();
+            let Some(candidates) = engine.query(
+                &roots,
+                authorized_roots,
+                &request.name,
+                &request.extensions,
+                cancel,
+            ) else {
+                return Ok(None);
+            };
+            if !candidates.covered && !candidates.scanning {
+                return Ok(None);
+            }
+            let backend = "spotlight";
+            let covered = candidates.covered;
+            let mut unique = BTreeSet::new();
+            let mut entries = Vec::new();
+            for path in candidates.paths {
+                check_cancel(cancel)?;
+                for (root, (alias, base)) in scope.roots.iter().enumerate() {
+                    if let Some(entry) = external_entry(&path, root, alias, base, &scope, allows)
+                        && query.matches(&entry)
+                        && unique.insert((root, entry.path.clone()))
+                    {
+                        entries.push(entry);
+                    }
+                }
+            }
+            entries.sort_unstable_by(Entry::rank);
+            (Arc::new(entries), 0, covered, candidates.scanning, backend)
+        };
+
+        let state = if scanning {
+            "indexing"
+        } else if covered {
+            "ready"
+        } else {
+            "partial"
+        };
+        let mut output = SearchResponse {
+            hits: Vec::new(),
+            complete: covered && !scanning,
+            scanning,
+            next_cursor: None,
+            backend,
+            scopes: scope
+                .roots
+                .iter()
+                .map(|(root, _)| SearchScope {
+                    root: root.clone(),
+                    state,
+                })
+                .collect(),
+            retry_after_ms: scanning.then_some(3000),
+        };
+        let mut bytes = 512;
+        for (index, entry) in entries.iter().enumerate().skip(position) {
+            check_cancel(cancel)?;
+            let path = scope.roots[entry.root].1.join(&entry.path);
+            if path
+                .parent()
+                .is_none_or(|parent| fs::read_dir(parent).is_err())
+            {
+                continue;
+            }
+            let Some(hit) =
+                live_hit(entry, &scope, allows).filter(|hit| query.matches_time(hit.modified_ms))
+            else {
+                continue;
+            };
+            if !add_hit(&mut output, hit, query.limit, &mut bytes) {
+                if !scanning {
+                    let token = format!("sp-{}", super::token::generate());
                     let mut pages = self.external_pages.lock().unwrap();
                     pages.retain(|page| page.expires > now);
                     if pages.len() >= 16 {
@@ -1053,7 +1242,7 @@ fn live_hit(
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn external_entry(
     path: &Path,
     root: usize,
