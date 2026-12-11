@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -33,16 +33,25 @@ use tokio::sync::{Semaphore, broadcast};
 
 use super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, ERR_REPARSE, Operation};
 use super::access_runtime::{AccessRuntime, AgentSearchError};
-use super::audit::{Audit, AuditEntry, now_iso};
+use super::agent_tokens::{AgentPrincipal, IdentityUpdateError};
+use super::audit::{
+    AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT, now_iso,
+    query_agent_logs,
+};
 use super::config::BridgeConfig;
 use super::exec_policy::ExecRequest;
 use super::exec_runtime::{ExecJobStatus, ExecRuntime, ExecSubmitError, MAX_STATUS_WAIT_MS};
 use super::handle;
 use super::path_guard;
+use super::remote_approval::RemoteApprovalRuntime;
+use super::remote_approval_api;
 use super::search::{SearchError, SearchRequest};
 use super::token;
+use super::tunnel_switch::{
+    SwitchRequestInput, SwitchSubmitError, cloudflare_setup_guidance, tailscale_setup_guidance,
+};
 
-pub const VERSION: &str = "0.3"; // 协议版本，与 Python 版对齐
+pub const VERSION: &str = "0.3"; // protocol version, aligned with the Python implementation
 pub const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_AGENT_READ_BYTES: u64 = 10 * 1024 * 1024;
 pub const DEFAULT_CHUNK_READ_BYTES: u64 = 2 * 1024 * 1024;
@@ -55,6 +64,13 @@ pub const RATE_WINDOW_SECS: u64 = 60;
 const MAX_SEARCH_REQUEST_BYTES: usize = 8 * 1024;
 /// 不携带内容的 POST（建目录、轮换令牌）只放行元数据。
 const MAX_METADATA_REQUEST_BYTES: usize = 32 * 1024;
+/// Number of client addresses the unauthenticated rate limiter remembers
+/// before it drops the entries whose window has already ended.
+const RATE_TABLE_SOFT_LIMIT: usize = 1024;
+/// Hard ceiling on tracked client addresses within a single active window:
+/// once reached even after pruning expired entries, reject unknown callers
+/// fail-closed rather than growing memory unboundedly under IP-spray traffic.
+const RATE_TABLE_HARD_LIMIT: usize = 16_384;
 
 // ---------- 路径集合 ----------
 
@@ -122,6 +138,12 @@ pub struct Stats {
 }
 
 impl Stats {
+    fn hit_public(&self, record_time: bool) {
+        self.total.fetch_add(1, Ordering::Relaxed);
+        if record_time {
+            *self.last_request.lock().unwrap() = Some(now_iso());
+        }
+    }
     fn hit(&self, authed: bool, record_time: bool) {
         self.total.fetch_add(1, Ordering::Relaxed);
         if authed {
@@ -180,20 +202,30 @@ impl Stats {
 
 // ---------- 状态 ----------
 
+fn edit_version(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256-{:x}", Sha256::digest(bytes))
+}
+
 struct Inner {
     paths: BridgePaths,
     token: RwLock<String>,
     config: RwLock<BridgeConfig>,
+    file_commits: RwLock<()>,
     token_update: RwLock<()>,
+    legacy_enabled: AtomicBool,
     audit: Audit,
     options: ApiOptions,
     rate: Mutex<HashMap<String, (Instant, u64)>>,
+    health_probe_audit_states: Mutex<HashMap<(String, Option<String>), u16>>,
     stats: Stats,
     file_stats: Stats,
     file_jobs: Arc<Semaphore>,
     control_jobs: Arc<Semaphore>,
     access: std::sync::OnceLock<Arc<AccessRuntime>>,
     exec: std::sync::OnceLock<Arc<ExecRuntime>>,
+    remote_approval: std::sync::OnceLock<Arc<RemoteApprovalRuntime>>,
+    runtime_logs: std::sync::OnceLock<Arc<Audit>>,
     device_names: std::sync::OnceLock<std::sync::Weak<crate::service::ServiceController>>,
 }
 
@@ -217,16 +249,21 @@ impl ApiState {
                     paths: BridgePaths::default(),
                     token: RwLock::new(tok),
                     config: RwLock::new(cfg),
+                    file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
+                    legacy_enabled: AtomicBool::new(false),
                     audit,
                     options: ApiOptions::default(),
                     rate: Mutex::new(HashMap::new()),
+                    health_probe_audit_states: Mutex::new(HashMap::new()),
                     stats: Stats::default(),
                     file_stats: Stats::default(),
                     file_jobs: Arc::new(Semaphore::new(4)),
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    remote_approval: std::sync::OnceLock::new(),
+                    runtime_logs: std::sync::OnceLock::new(),
                     device_names: std::sync::OnceLock::new(),
                 }),
             },
@@ -250,16 +287,21 @@ impl ApiState {
                     paths,
                     token: RwLock::new(tok),
                     config: RwLock::new(cfg),
+                    file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
+                    legacy_enabled: AtomicBool::new(false),
                     audit,
                     options,
                     rate: Mutex::new(HashMap::new()),
+                    health_probe_audit_states: Mutex::new(HashMap::new()),
                     stats: Stats::default(),
                     file_stats: Stats::default(),
                     file_jobs: Arc::new(Semaphore::new(4)),
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    remote_approval: std::sync::OnceLock::new(),
+                    runtime_logs: std::sync::OnceLock::new(),
                     device_names: std::sync::OnceLock::new(),
                 }),
             },
@@ -272,7 +314,14 @@ impl ApiState {
     }
     pub(crate) fn set_token(&self, t: String) {
         let _guard = self.inner.token_update.write().unwrap();
+        self.inner.audit.protect_secret(&t);
         *self.inner.token.write().unwrap() = t;
+    }
+    pub fn legacy_api_enabled(&self) -> bool {
+        self.inner.legacy_enabled.load(Ordering::Relaxed)
+    }
+    pub fn set_legacy_api_enabled(&self, enabled: bool) {
+        self.inner.legacy_enabled.store(enabled, Ordering::Relaxed);
     }
     pub fn read_only(&self) -> bool {
         self.inner.config.read().unwrap().read_only
@@ -285,6 +334,9 @@ impl ApiState {
     }
     pub fn stats(&self) -> &Stats {
         &self.inner.stats
+    }
+    pub(crate) fn clear_health_probe_audit_states(&self) {
+        self.inner.health_probe_audit_states.lock().unwrap().clear();
     }
     pub fn stats_snapshot(&self) -> Value {
         let mut value = self.stats().snapshot();
@@ -300,11 +352,39 @@ impl ApiState {
     pub(crate) fn attach_exec(&self, exec: Arc<ExecRuntime>) {
         let _ = self.inner.exec.set(exec);
     }
+    pub(crate) fn attach_remote_approval(&self, remote: Arc<RemoteApprovalRuntime>) {
+        let _ = self.inner.remote_approval.set(remote);
+    }
+    pub(crate) fn attach_runtime_logs(&self, logs: Arc<Audit>) {
+        let _ = self.inner.runtime_logs.set(logs);
+    }
+    pub(crate) fn runtime_logs(&self) -> Option<Arc<Audit>> {
+        self.inner
+            .runtime_logs
+            .get()
+            .cloned()
+            .or_else(|| self.controller().map(|c| c.logs.clone()))
+    }
     pub(crate) fn attach_device_names(
         &self,
         controller: std::sync::Weak<crate::service::ServiceController>,
     ) {
         let _ = self.inner.device_names.set(controller);
+    }
+    pub(crate) fn access(&self) -> Option<&Arc<AccessRuntime>> {
+        self.inner.access.get()
+    }
+    pub(crate) fn exec(&self) -> Option<&Arc<ExecRuntime>> {
+        self.inner.exec.get()
+    }
+    pub(crate) fn remote_approval(&self) -> Option<&Arc<RemoteApprovalRuntime>> {
+        self.inner.remote_approval.get()
+    }
+    pub(crate) fn controller(&self) -> Option<Arc<crate::service::ServiceController>> {
+        self.inner
+            .device_names
+            .get()
+            .and_then(|weak| weak.upgrade())
     }
     fn as_agent(&self) -> Self {
         Self {
@@ -314,13 +394,53 @@ impl ApiState {
     }
     fn check_auth(&self, header: Option<&str>) -> bool {
         if self.agent {
-            self.inner
+            let Some((_, first_use)) = self
+                .inner
                 .access
                 .get()
-                .is_some_and(|access| access.agent_auth(header))
+                .and_then(|access| access.authenticate_agent_with_first_use(header))
+            else {
+                return false;
+            };
+            if let Some(controller) = self
+                .inner
+                .device_names
+                .get()
+                .and_then(|weak| weak.upgrade())
+            {
+                controller.notify_agent_authenticated(first_use);
+            }
+            true
         } else {
             token::check_auth_header(header, &self.token())
         }
+    }
+    fn check_auth_readonly(&self, header: Option<&str>) -> bool {
+        if self.agent {
+            self.inner
+                .access
+                .get()
+                .is_some_and(|access| access.authenticate_agent_readonly(header).is_some())
+        } else {
+            token::check_auth_header(header, &self.token())
+        }
+    }
+    fn agent_principal(&self, header: Option<&str>) -> Option<AgentPrincipal> {
+        if !self.agent {
+            return None;
+        }
+        self.inner
+            .access
+            .get()
+            .and_then(|access| access.authenticate_agent_readonly(header))
+    }
+    fn check_health_probe(&self, header: Option<&str>) -> bool {
+        self.agent
+            && self
+                .inner
+                .access
+                .get()
+                .is_some_and(|access| access.authenticate_health_probe(header))
     }
     pub(crate) fn file_view(&self) -> BridgeConfig {
         let config = self.config_snapshot();
@@ -373,11 +493,22 @@ impl ApiState {
     }
     pub fn update_config(&self, cfg: BridgeConfig) -> Result<(), String> {
         if cfg.roots.is_empty() {
-            return Err("至少保留一个开放目录".into());
+            return Err(crate::profile::msg(
+                "至少保留一个开放目录",
+                "Keep at least one shared folder",
+                "共有フォルダーを少なくとも1つ残してください",
+                "공유 폴더를 하나 이상 유지하세요",
+            ));
         }
         cfg.ensure_roots().map_err(|e| e.to_string())?;
-        cfg.save_to(&self.inner.paths.config)
-            .map_err(|_| "保存文件配置失败，原配置已保留".to_string())?;
+        cfg.save_to(&self.inner.paths.config).map_err(|_| {
+            crate::profile::msg(
+                "保存文件配置失败，原配置已保留",
+                "Saving the file configuration failed; the original configuration was kept",
+                "ファイル設定の保存に失敗しました。元の設定が保持されています",
+                "파일 구성 저장에 실패했습니다. 원래 구성은 유지되었습니다",
+            )
+        })?;
         *self.inner.config.write().unwrap() = cfg;
         Ok(())
     }
@@ -386,17 +517,26 @@ impl ApiState {
     }
     fn rotate_token_if(&self, authorized: impl FnOnce(&str) -> bool) -> Result<bool, String> {
         // Complete admitted legacy writes before publishing a new credential.
-        let _guard = self
-            .inner
-            .token_update
-            .write()
-            .map_err(|_| "令牌更新锁不可用".to_string())?;
+        let _guard = self.inner.token_update.write().map_err(|_| {
+            crate::profile::msg(
+                "令牌更新锁不可用",
+                "The token update lock is unavailable",
+                "トークン更新ロックは利用できません",
+                "토큰 업데이트 잠금을 사용할 수 없습니다",
+            )
+        })?;
         if !authorized(&self.inner.token.read().unwrap()) {
             return Ok(false);
         }
         let new_token = token::generate();
-        token::save(&self.inner.paths.token, &new_token)
-            .map_err(|_| "保存令牌失败，原令牌仍有效".to_string())?;
+        token::save(&self.inner.paths.token, &new_token).map_err(|_| {
+            crate::profile::msg(
+                "保存令牌失败，原令牌仍有效",
+                "Saving the token failed; the original token is still valid",
+                "トークンの保存に失敗しました。元のトークンは引き続き有効です",
+                "토큰 저장에 실패했습니다. 원래 토큰은 계속 유효합니다",
+            )
+        })?;
         self.inner.audit.protect_secret(&new_token);
         *self.inner.token.write().unwrap() = new_token;
         Ok(true)
@@ -408,6 +548,9 @@ impl ApiState {
     fn hit(&self, authed: bool) {
         self.inner.stats.hit(authed, true);
     }
+    fn hit_public(&self) {
+        self.inner.stats.hit_public(true);
+    }
 }
 
 // ---------- 鉴权与限流 ----------
@@ -416,9 +559,19 @@ enum Gate {
     Ok,
     Unauth,
     RateLimited,
+    NotFound,
 }
 
 fn gate(state: &ApiState, parts: &axum::http::request::Parts) -> Gate {
+    // 旧版 /api 兼容接口默认关闭：未显式开启时整个旧表面按不存在处理，
+    // 但仍走未鉴权限流以防匿名请求无节流刷写审计日志。Agent 表面（state.agent）不受影响。
+    if !state.agent && !state.legacy_api_enabled() {
+        return if !allow_unauth(state, &client_of(parts)) {
+            Gate::RateLimited
+        } else {
+            Gate::NotFound
+        };
+    }
     if state.check_auth(auth_header(parts)) {
         return Gate::Ok;
     }
@@ -447,7 +600,16 @@ fn allow_unauth(state: &ApiState, ip: &str) -> bool {
     } else {
         (start, count)
     };
-    let count = count + 1;
+    let count = count.saturating_add(1);
+    // Keep the table bounded when the listener is reachable from many
+    // addresses: finished windows carry no information.
+    if map.len() >= RATE_TABLE_SOFT_LIMIT && !map.contains_key(ip) {
+        let window = opts.rate_window_secs;
+        map.retain(|_, (began, _)| now.duration_since(*began).as_secs() < window);
+        if map.len() >= RATE_TABLE_HARD_LIMIT {
+            return false;
+        }
+    }
     map.insert(ip.to_string(), (start, count));
     count <= opts.rate_limit
 }
@@ -543,29 +705,71 @@ fn record_response(
     path: Option<&str>,
     bytes: Option<u64>,
     search: Option<(&'static str, u64)>,
+    error: Option<String>,
 ) {
     let endpoint = parts
         .extensions
         .get::<OriginalUri>()
         .map_or(parts.uri.path(), |original| original.0.path());
     state.stats().complete(endpoint, code, bytes);
-    if matches!(
+    let is_active_file_endpoint = matches!(
         endpoint,
-        "/api/list"
-            | "/api/read"
-            | "/api/write"
-            | "/api/mkdir"
-            | "/agent/v1/list"
+        "/agent/v1/list"
             | "/agent/v1/read"
             | "/agent/v1/write"
             | "/agent/v1/mkdir"
             | "/agent/v1/search"
             | "/agent/v1/locations/desktop"
-    ) {
+    ) || (state.legacy_api_enabled()
+        && matches!(
+            endpoint,
+            "/api/list" | "/api/read" | "/api/write" | "/api/mkdir"
+        ));
+    if is_active_file_endpoint {
         // Keep all requests in the audit and diagnostics. File activity has a
         // separate counter and only authenticated attempts update its time.
         state.inner.file_stats.hit(authed, authed);
         state.inner.file_stats.complete(endpoint, code, bytes);
+    }
+    let (token_id, token_name) = if state.agent && authed {
+        state
+            .agent_principal(auth_header(parts))
+            .map(|p| (Some(p.token_id.clone()), Some(p.display_label())))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    let is_compact_legacy_health = endpoint == "/api/health"
+        && parts
+            .uri
+            .query()
+            .is_some_and(|q| q.split('&').any(|pair| pair == "compact=1"));
+    let is_agent_health = endpoint == "/agent/v1/health";
+    let is_root_status = endpoint == "/";
+    if is_agent_health || is_compact_legacy_health || is_root_status {
+        let probe_key = if is_compact_legacy_health {
+            Some("__legacy_compact__".to_owned())
+        } else if is_root_status {
+            Some(format!("__root_{}__", parts.method.as_str()))
+        } else if token_id.is_some() {
+            token_id.clone()
+        } else if authed {
+            Some("__internal_probe__".to_owned())
+        } else {
+            None
+        };
+        let mut states = state.inner.health_probe_audit_states.lock().unwrap();
+        let key = (endpoint.to_string(), probe_key);
+        if code != 200 {
+            states.clear();
+        } else {
+            if states.len() >= 64 && !states.contains_key(&key) {
+                states.clear();
+            }
+            if states.insert(key, code) == Some(200) {
+                return;
+            }
+        }
     }
     state.audit().record(&AuditEntry {
         ts: now_iso(),
@@ -579,6 +783,10 @@ fn record_response(
         bytes,
         search_backend: search.map(|(backend, _)| backend),
         search_ms: search.map(|(_, elapsed)| elapsed),
+        token_id,
+        token_name,
+        actor: None,
+        error: if code >= 400 { error } else { None },
     });
 }
 
@@ -594,7 +802,15 @@ fn respond_with_search(
     bytes: Option<u64>,
     search: Option<(&'static str, u64)>,
 ) -> Response {
-    record_response(state, parts, code, authed, root, path, bytes, search);
+    let error = if code >= 400 {
+        serde_json::to_value(&body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|raw| super::audit::sanitize_audit_error(&raw))
+    } else {
+        None
+    };
+    record_response(state, parts, code, authed, root, path, bytes, search, error);
     let mut response = json_resp(code, &body);
     if state.agent {
         response.headers_mut().insert(
@@ -618,6 +834,17 @@ pub fn json_resp(code: u16, body: &impl Serialize) -> Response {
 
 pub fn router(state: ApiState) -> Router {
     let agent = Router::new()
+        .route("/health", get(agent_health))
+        .route("/connection", get(agent_connection))
+        .route(
+            "/connection/switch-request",
+            post(agent_connection_switch_request),
+        )
+        .route(
+            "/connection/switch-request/{id}",
+            get(agent_connection_switch_status),
+        )
+        .route("/logs", get(agent_logs))
         .route("/roots", get(agent_roots))
         .route("/locations/desktop", get(agent_desktop))
         .route("/search", post(agent_search))
@@ -629,10 +856,13 @@ pub fn router(state: ApiState) -> Router {
         .route("/exec/{job_id}", get(agent_exec_status))
         .route("/exec/{job_id}/cancel", post(agent_exec_cancel))
         .route("/device-name/confirm", post(confirm_device_name))
+        .route("/client/identity", post(agent_client_identity))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .with_state(state.as_agent());
+    let approval = remote_approval_api::router(state.clone());
     Router::new()
+        .route("/", get(root_status))
         .route("/api/health", get(health))
         .route("/api/list", get(list))
         .route("/api/read", get(read))
@@ -643,6 +873,7 @@ pub fn router(state: ApiState) -> Router {
         .method_not_allowed_fallback(not_found)
         .with_state(state)
         .nest("/agent/v1", agent)
+        .nest("/approval", approval)
 }
 
 /// 在 127.0.0.1 上启动服务（与 Python 版一致的绑定面）。
@@ -671,6 +902,53 @@ pub async fn serve_listener(
 
 // ---------- GET ----------
 
+/// 根路径最小连通状态响应：供 Muse 安全卡片等客户端在提交凭证前探测服务可达性，
+/// 仅返回无敏感字段的极简状态（不暴露版本号、目录或令牌信息），且受未鉴权限流约束。
+async fn root_status(State(s): State<ApiState>, req: Request) -> Response {
+    let (parts, _) = req.into_parts();
+    blocking_response(s.inner.control_jobs.clone(), move || {
+        root_status_sync(s, parts)
+    })
+    .await
+}
+
+fn root_status_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
+    if !allow_unauth(&s, &client_of(&parts)) {
+        s.hit(false);
+        let mut response = respond(
+            &s,
+            &parts,
+            429,
+            json!({"error": "rate limit exceeded"}),
+            false,
+            None,
+            None,
+            None,
+        );
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        return response;
+    }
+    s.hit_public();
+    let mut response = respond(
+        &s,
+        &parts,
+        200,
+        json!({"ok": true}),
+        false,
+        None,
+        None,
+        None,
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 async fn health(State(s): State<ApiState>, req: Request) -> Response {
     let (parts, _) = req.into_parts();
     // Reserve slots for health and inexpensive responses when the disk is busy.
@@ -682,6 +960,22 @@ fn health_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
         Gate::Ok => {
             s.hit(true);
             let _guard = s.access_guard();
+            if parts
+                .uri
+                .query()
+                .is_some_and(|q| q.split('&').any(|pair| pair == "compact=1"))
+            {
+                return respond(
+                    &s,
+                    &parts,
+                    200,
+                    json!({"ok": true, "version": VERSION}),
+                    true,
+                    None,
+                    None,
+                    None,
+                );
+            }
             let file = s.file_view();
             let roots: Vec<String> = file.roots.keys().cloned().collect();
             respond(
@@ -721,6 +1015,19 @@ fn health_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
                 None,
             )
         }
+        Gate::NotFound => {
+            s.hit(false);
+            respond(
+                &s,
+                &parts,
+                404,
+                json!({"error": "not found"}),
+                false,
+                None,
+                None,
+                None,
+            )
+        }
     }
 }
 
@@ -729,30 +1036,365 @@ async fn list(State(s): State<ApiState>, req: Request) -> Response {
     blocking_response(s.inner.file_jobs.clone(), move || list_sync(s, parts)).await
 }
 
+async fn agent_health(State(state): State<ApiState>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        if state.check_health_probe(auth_header(&parts)) {
+            state.hit(true);
+            return respond(
+                &state,
+                &parts,
+                200,
+                json!({"ok": true, "version": "1"}),
+                true,
+                None,
+                None,
+                None,
+            );
+        }
+        if let Some(response) = get_auth_failure(&state, &parts) {
+            return response;
+        }
+        respond(
+            &state,
+            &parts,
+            200,
+            json!({"ok": true, "version": "1"}),
+            true,
+            None,
+            None,
+            None,
+        )
+    })
+    .await
+}
+
+pub(crate) fn matches_agent_health(body: &Value) -> bool {
+    body["ok"] == true && body["version"] == "1"
+}
+
+async fn agent_connection(State(state): State<ApiState>, request: Request) -> Response {
+    let controller = state.controller();
+    let (parts, _) = request.into_parts();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        if let Some(response) = get_auth_failure(&state, &parts) {
+            return response;
+        }
+        if state.agent_principal(auth_header(&parts)).is_none() {
+            return unauthorized_response(&state, &parts);
+        }
+        match controller {
+            Some(ctrl) => respond(
+                &state,
+                &parts,
+                200,
+                ctrl.agent_connection_posture(),
+                true,
+                None,
+                None,
+                None,
+            ),
+            None => respond(
+                &state,
+                &parts,
+                503,
+                json!({"error": "connection state unavailable"}),
+                true,
+                None,
+                None,
+                None,
+            ),
+        }
+    })
+    .await
+}
+
+fn parse_bool_query_flag(q: &HashMap<String, String>, key: &str) -> Result<bool, String> {
+    match q.get(key).map(String::as_str) {
+        None => Ok(false),
+        Some("1" | "true" | "TRUE" | "True") => Ok(true),
+        Some("0" | "false" | "FALSE" | "False") => Ok(false),
+        _ => Err(format!("{key} must be 1, true, 0, or false")),
+    }
+}
+
+async fn agent_logs(State(state): State<ApiState>, request: Request) -> Response {
+    let runtime_logs = state.runtime_logs();
+    let (parts, _) = request.into_parts();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        if let Some(response) = get_auth_failure(&state, &parts) {
+            return response;
+        }
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let q = query_map(parts.uri.query());
+        let kind = match q.get("kind").map(String::as_str) {
+            None | Some("all") => AgentLogKind::All,
+            Some("audit") => AgentLogKind::Audit,
+            Some("runtime") => AgentLogKind::Runtime,
+            _ => {
+                return respond(
+                    &state,
+                    &parts,
+                    400,
+                    json!({"error": "kind must be all, audit, or runtime"}),
+                    true,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        };
+        let limit = match q.get("limit") {
+            None => DEFAULT_AGENT_LOGS_LIMIT,
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(n) if n >= 1 => n.min(MAX_AGENT_LOGS_LIMIT),
+                _ => {
+                    return respond(
+                        &state,
+                        &parts,
+                        400,
+                        json!({"error": "limit must be a positive integer"}),
+                        true,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            },
+        };
+        let errors_only = match parse_bool_query_flag(&q, "errors_only") {
+            Ok(v) => v,
+            Err(msg) => {
+                return respond(
+                    &state,
+                    &parts,
+                    400,
+                    json!({"error": msg}),
+                    true,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        };
+        let payload = query_agent_logs(
+            state.audit(),
+            runtime_logs.as_deref(),
+            &principal.token_id,
+            kind,
+            limit,
+            errors_only,
+        );
+        respond(&state, &parts, 200, payload, true, None, None, None)
+    })
+    .await
+}
+
+async fn agent_connection_switch_request(
+    State(state): State<ApiState>,
+    request: Request,
+) -> Response {
+    let controller = state.controller();
+    let (parts, body) = request.into_parts();
+    let body = match post_gate_limited(&state, &parts, body, 4 * 1024).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(input) = serde_json::from_value::<SwitchRequestInput>(body) else {
+        return post_failure(&state, &parts, 400, "invalid switch request", true).await;
+    };
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let Some(ctrl) = controller else {
+            return respond(
+                &state,
+                &parts,
+                503,
+                json!({"error": "connection state unavailable"}),
+                true,
+                None,
+                None,
+                None,
+            );
+        };
+        match ctrl.submit_connection_switch(&principal, input) {
+            Ok(accepted) => {
+                let summary = format!(
+                    "awaiting_confirmation ({}): {} -> {}",
+                    accepted.request_id, accepted.from_provider, accepted.to_provider
+                );
+                respond(
+                    &state,
+                    &parts,
+                    202,
+                    accepted,
+                    true,
+                    None,
+                    Some(&summary),
+                    None,
+                )
+            }
+            Err(SwitchSubmitError::Invalid(message)) => respond(
+                &state,
+                &parts,
+                400,
+                json!({"error": message}),
+                true,
+                None,
+                None,
+                None,
+            ),
+            Err(SwitchSubmitError::AlreadyActive) => respond(
+                &state,
+                &parts,
+                409,
+                json!({
+                    "error": "already_using_target_provider",
+                    "message": "connection is already configured with the requested provider and port",
+                }),
+                true,
+                None,
+                None,
+                None,
+            ),
+            Err(SwitchSubmitError::TailscaleNotReady) => respond(
+                &state,
+                &parts,
+                409,
+                tailscale_setup_guidance(),
+                true,
+                None,
+                Some("tailscale_not_ready"),
+                None,
+            ),
+            Err(SwitchSubmitError::CloudflareNotConfigured {
+                cloudflared_cli_ready,
+            }) => respond(
+                &state,
+                &parts,
+                409,
+                cloudflare_setup_guidance(cloudflared_cli_ready),
+                true,
+                None,
+                Some("cloudflare_not_configured"),
+                None,
+            ),
+            Err(SwitchSubmitError::PendingExists { retry_after_sec }) => respond(
+                &state,
+                &parts,
+                409,
+                json!({
+                    "error": "switch_request_pending",
+                    "retry_after_sec": retry_after_sec,
+                    "message": "another connection switch request is already awaiting confirmation or being applied",
+                }),
+                true,
+                None,
+                Some("switch_request_pending"),
+                None,
+            ),
+            Err(SwitchSubmitError::RateLimited) => respond(
+                &state,
+                &parts,
+                429,
+                json!({
+                    "error": "rate_limited",
+                    "message": "too many connection switch requests; retry later",
+                }),
+                true,
+                None,
+                Some("rate_limited"),
+                None,
+            ),
+        }
+    })
+    .await
+}
+
+async fn agent_connection_switch_status(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let controller = state.controller();
+    let (parts, _) = request.into_parts();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        if let Some(response) = get_auth_failure(&state, &parts) {
+            return response;
+        }
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let Some(ctrl) = controller else {
+            return respond(
+                &state,
+                &parts,
+                503,
+                json!({"error": "connection state unavailable"}),
+                true,
+                None,
+                None,
+                None,
+            );
+        };
+        match ctrl.get_connection_switch_status(&principal.token_id, &id) {
+            Some(view) => respond(&state, &parts, 200, view, true, None, Some(&id), None),
+            None => respond(
+                &state,
+                &parts,
+                404,
+                json!({"error": "switch request not found"}),
+                true,
+                None,
+                Some(&id),
+                None,
+            ),
+        }
+    })
+    .await
+}
+
 async fn agent_roots(State(state): State<ApiState>, request: Request) -> Response {
-    agent_metadata(state, request, |access| {
+    let exec = state.inner.exec.get().cloned();
+    agent_metadata(state, request, move |access, principal| {
         let aliases = |operation| {
             access
-                .agent_roots(operation)
+                .agent_roots_for(principal, operation)
                 .unwrap_or_default()
                 .into_keys()
                 .collect::<Vec<_>>()
         };
+        let (exec_cwd_required_roots, network_roots) = access.agent_root_hints_for(principal);
         Some(json!({
+            "exec": exec.as_ref().is_some_and(|e| e.available_for(principal)),
+            "logs": true,
             "version": "1",
             "roots": {
                 "search": aliases(Operation::Search),
                 "read": aliases(Operation::Read),
                 "write": aliases(Operation::Write),
             },
+            "exec_cwd_required_roots": exec_cwd_required_roots,
+            "network_roots": network_roots,
         }))
     })
     .await
 }
 
 async fn agent_desktop(State(state): State<ApiState>, request: Request) -> Response {
-    agent_metadata(state, request, |access| {
-        access.agent_desktop().map(|location| json!(location))
+    agent_metadata(state, request, |access, principal| {
+        access
+            .agent_desktop_for(principal)
+            .map(|location| json!(location))
     })
     .await
 }
@@ -760,7 +1402,7 @@ async fn agent_desktop(State(state): State<ApiState>, request: Request) -> Respo
 async fn agent_metadata(
     state: ApiState,
     request: Request,
-    data: impl FnOnce(&AccessRuntime) -> Option<Value> + Send + 'static,
+    data: impl FnOnce(&AccessRuntime, &AgentPrincipal) -> Option<Value> + Send + 'static,
 ) -> Response {
     let (parts, _) = request.into_parts();
     blocking_response(state.inner.control_jobs.clone(), move || {
@@ -768,7 +1410,15 @@ async fn agent_metadata(
         if let Some(response) = get_auth_failure(&state, &parts) {
             return response;
         }
-        match state.inner.access.get().and_then(|access| data(access)) {
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        match state
+            .inner
+            .access
+            .get()
+            .and_then(|access| data(access, &principal))
+        {
             Some(body) => respond(&state, &parts, 200, body, true, None, None, None),
             None => access_denied(&state, &parts),
         }
@@ -782,6 +1432,7 @@ fn get_auth_failure(state: &ApiState, parts: &axum::http::request::Parts) -> Opt
             state.hit(true);
             return None;
         }
+        Gate::NotFound => (404, "not found"),
         Gate::Unauth => (401, "unauthorized"),
         Gate::RateLimited => (429, "rate limit exceeded"),
     };
@@ -828,7 +1479,14 @@ fn list_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
         Err(response) => return response,
     };
 
+    // Only the first `list_max` entries in sort order are returned. Selecting
+    // them while enumerating keeps memory proportional to `list_max` even for
+    // a directory with millions of entries.
+    let list_max = s.options().list_max;
+    let prune_at = list_max.saturating_mul(2).max(list_max.saturating_add(1));
     let mut entries = Vec::new();
+    let mut seen = 0usize;
+    let mut truncated = false;
     let listed = handle::list(&resolved, |entry| {
         let path = resolved.path.join(&entry.name);
         if s.agent {
@@ -844,8 +1502,9 @@ fn list_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
             return;
         }
         let name = entry.name.to_string_lossy().into_owned();
+        // The enumeration index preserves the previous stable order for equal keys.
         entries.push((
-            (!entry.is_directory, name.to_lowercase(), entries.len()),
+            (!entry.is_directory, name.to_lowercase(), seen),
             DirectoryEntry {
                 name,
                 mtime: entry.mtime,
@@ -853,17 +1512,21 @@ fn list_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
                 kind: if entry.is_directory { "dir" } else { "file" },
             },
         ));
+        seen += 1;
+        if entries.len() >= prune_at {
+            entries.select_nth_unstable_by(list_max, |a, b| a.0.cmp(&b.0));
+            entries.truncate(list_max);
+            truncated = true;
+        }
     });
     if let Err(error) = listed {
         return file_error(&s, &parts, &root_name, &rel, error, Some("not a directory"));
     }
 
-    // The enumeration index preserves the previous stable order for equal keys.
-    let list_max = s.options().list_max;
-    let truncated = entries.len() > list_max;
-    if truncated {
+    if entries.len() > list_max {
         entries.select_nth_unstable_by(list_max, |a, b| a.0.cmp(&b.0));
         entries.truncate(list_max);
+        truncated = true;
     }
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let entries = entries.into_iter().map(|(_, entry)| entry).collect();
@@ -1202,11 +1865,15 @@ fn read_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
                 Some(&rel),
                 Some(bytes_read),
                 None,
+                None,
             );
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, content_type_for_path(&rel))
                 .header(header::CACHE_CONTROL, "no-store")
+                // The declared type is derived from the file name only; stop
+                // clients from sniffing file content into an active type.
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                 .header(header::ETAG, format!("\"{etag}\""))
                 .header("x-file-total-size", size.to_string())
                 .header("x-file-offset", chunk_offset.to_string())
@@ -1271,7 +1938,8 @@ fn read_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
     if n > max_read {
         return read_too_large_response(&s, &parts, &root_name, &rel, None, max_read);
     }
-    let body = match String::from_utf8(data) {
+    let version = s.agent.then(|| edit_version(&data));
+    let mut body = match String::from_utf8(data) {
         Ok(text) => json!({"encoding": "text", "content": text}),
         Err(e) => {
             let bytes = e.into_bytes();
@@ -1280,6 +1948,9 @@ fn read_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
             json!({"encoding": "base64", "content": encoded})
         }
     };
+    if let Some(version) = version {
+        body["edit_version"] = json!(version);
+    }
     respond(
         &s,
         &parts,
@@ -1361,6 +2032,10 @@ async fn post_gate_limited(
             s.hit(false);
             return Err(post_failure(s, parts, 429, "rate limit exceeded", false).await);
         }
+        Gate::NotFound => {
+            s.hit(false);
+            return Err(post_failure(s, parts, 404, "not found", false).await);
+        }
     }
     s.hit(true);
 
@@ -1392,20 +2067,29 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
     let Ok(exec_req) = serde_json::from_value::<ExecRequest>(body) else {
         return post_failure(&state, &parts, 400, "invalid exec request", true).await;
     };
-    let Some(access) = state.inner.access.get().cloned() else {
-        return post_failure(&state, &parts, 403, "command execution unavailable", true).await;
-    };
     let Some(exec) = state.inner.exec.get().cloned() else {
         return post_failure(&state, &parts, 403, "exec_disabled", true).await;
     };
     let client = client_of(&parts);
-    blocking_response(state.inner.file_jobs.clone(), move || {
+    let wait_ms = exec_req.wait_ms;
+    let submitted_job: Arc<std::sync::Mutex<Option<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let submitted_job_sink = submitted_job.clone();
+    let exec_for_wait = exec.clone();
+    let mut response = blocking_response(state.inner.file_jobs.clone(), move || {
         let _guard = state.access_guard();
-        if let Some(response) = reject_changed_credential(&state, &parts) {
-            return response;
-        }
-        match exec.submit(exec_req, &access, &client) {
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let Some(guard) = _guard else {
+            return json_resp(403, &json!({"error":"command execution unavailable"}));
+        };
+        match exec.submit(&principal, exec_req, guard, &client) {
             Ok((code, view)) => {
+                if view.status == ExecJobStatus::Running && wait_ms != Some(0) {
+                    *submitted_job_sink.lock().unwrap() =
+                        Some((principal.token_id.clone(), view.job_id.clone()));
+                }
                 let mut response = json_resp(code, &view);
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
@@ -1453,9 +2137,38 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 None,
                 None,
             ),
+            Err(ExecSubmitError::TooManyPendingApprovals) => respond(
+                &state,
+                &parts,
+                429,
+                json!({"error": "too many pending approvals; wait for approval or expiry"}),
+                true,
+                None,
+                None,
+                None,
+            ),
         }
     })
-    .await
+    .await;
+    // The submit short-wait runs here, after the file_jobs permit has been
+    // released, so a waiting submit no longer queues /read, /write, and
+    // /list behind it. The response contract is unchanged: the waited-for
+    // view replaces the immediate one under the same status-code rule.
+    let submitted = submitted_job.lock().unwrap().take();
+    if let Some((token_id, job_id)) = submitted {
+        let waited = tokio::task::spawn_blocking(move || {
+            exec_for_wait.wait_for_job(&token_id, &job_id, wait_ms);
+            exec_for_wait.get_job_for(&token_id, &job_id)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(view) = waited {
+            let code = if view.status.is_terminal() { 200 } else { 202 };
+            response = exec_no_store_response(code, &view);
+        }
+    }
+    response
 }
 
 fn exec_no_store_response(code: u16, view: &impl Serialize) -> Response {
@@ -1491,6 +2204,9 @@ async fn agent_exec_status(
         if let Some(response) = get_auth_failure(&init_state, &init_parts) {
             return Err(response);
         }
+        let Some(principal) = init_state.agent_principal(auth_header(&init_parts)) else {
+            return Err(unauthorized_response(&init_state, &init_parts));
+        };
         let Some(exec) = init_state.inner.exec.get().cloned() else {
             return Err(respond(
                 &init_state,
@@ -1503,8 +2219,10 @@ async fn agent_exec_status(
                 None,
             ));
         };
-        match exec.subscribe_job(&init_job_id) {
-            Some((view, rx, approval_expires)) => Ok((exec, view, rx, approval_expires)),
+        match exec.subscribe_job_for(&principal.token_id, &init_job_id) {
+            Some((view, rx, approval_expires)) => {
+                Ok((exec, principal.token_id, view, rx, approval_expires))
+            }
             None => Err(respond(
                 &init_state,
                 &init_parts,
@@ -1525,7 +2243,7 @@ async fn agent_exec_status(
         ))
     });
 
-    let (exec, mut current_view, mut rx, mut current_expires) = match initial {
+    let (exec, token_id, mut current_view, mut rx, mut current_expires) = match initial {
         Ok(sub) => sub,
         Err(response) => return response,
     };
@@ -1553,7 +2271,7 @@ async fn agent_exec_status(
 
         let waited = tokio::time::timeout_at(step_deadline, rx.changed()).await;
 
-        if !state.check_auth(auth_header(&parts)) {
+        if !state.check_auth_readonly(auth_header(&parts)) {
             let state = state.clone();
             return blocking_response(state.inner.control_jobs.clone(), move || {
                 unauthorized_response(&state, &parts)
@@ -1561,7 +2279,8 @@ async fn agent_exec_status(
             .await;
         }
 
-        let Some((next_view, next_expires)) = exec.get_job_with_expiry(&job_id) else {
+        let Some((next_view, next_expires)) = exec.get_job_with_expiry_for(&token_id, &job_id)
+        else {
             let state = state.clone();
             return blocking_response(state.inner.control_jobs.clone(), move || {
                 respond(
@@ -1603,9 +2322,9 @@ async fn agent_exec_cancel(
     }
     blocking_response(state.inner.control_jobs.clone(), move || {
         let _guard = state.access_guard();
-        if let Some(response) = reject_changed_credential(&state, &parts) {
-            return response;
-        }
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
         let Some(exec) = state.inner.exec.get() else {
             return respond(
                 &state,
@@ -1618,7 +2337,7 @@ async fn agent_exec_cancel(
                 None,
             );
         };
-        match exec.cancel_job(&job_id) {
+        match exec.cancel_job_for(&principal.token_id, &job_id) {
             Some(view) => respond(&state, &parts, 200, view, true, None, Some(&job_id), None),
             None => respond(
                 &state,
@@ -1669,6 +2388,93 @@ async fn confirm_device_name(State(state): State<ApiState>, request: Request) ->
             ),
         };
         respond(&state, &parts, code, body, true, None, None, None)
+    })
+    .await
+}
+
+async fn agent_client_identity(State(state): State<ApiState>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match post_gate_limited(&state, &parts, body, 512).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Some(raw_name) = body.get("name").and_then(Value::as_str) else {
+        return post_failure(&state, &parts, 400, "missing client name", true).await;
+    };
+    let raw_name = raw_name.to_owned();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let Some(access) = state.inner.access.get() else {
+            return unauthorized_response(&state, &parts);
+        };
+        match access.update_client_identity(&principal.token_id, &raw_name) {
+            Ok(result) => {
+                let summary = match &result.previous_name {
+                    Some(prev) if result.changed => format!("identity: {prev} -> {}", result.name),
+                    _ => format!("identity: {}", result.name),
+                };
+                if result.changed
+                    && let Some(controller) = state
+                        .inner
+                        .device_names
+                        .get()
+                        .and_then(|weak| weak.upgrade())
+                {
+                    controller.notify_client_identity_changed(
+                        result.previous_name.as_deref(),
+                        &result.name,
+                    );
+                }
+                respond(
+                    &state,
+                    &parts,
+                    200,
+                    json!({
+                        "ok": true,
+                        "name": result.name,
+                        "previous_name": result.previous_name,
+                        "changed": result.changed,
+                    }),
+                    true,
+                    None,
+                    Some(&summary),
+                    None,
+                )
+            }
+            Err(IdentityUpdateError::Invalid(message)) => respond(
+                &state,
+                &parts,
+                400,
+                json!({"error": message}),
+                true,
+                None,
+                None,
+                None,
+            ),
+            Err(IdentityUpdateError::RateLimited) => respond(
+                &state,
+                &parts,
+                429,
+                json!({"error": "too many identity updates; retry shortly"}),
+                true,
+                None,
+                None,
+                None,
+            ),
+            Err(IdentityUpdateError::NotFound) => unauthorized_response(&state, &parts),
+            Err(IdentityUpdateError::SaveFailed) => respond(
+                &state,
+                &parts,
+                500,
+                json!({"error": "failed to save client identity"}),
+                true,
+                None,
+                None,
+                None,
+            ),
+        }
     })
     .await
 }
@@ -1755,7 +2561,7 @@ fn reject_changed_credential(
     state: &ApiState,
     parts: &axum::http::request::Parts,
 ) -> Option<Response> {
-    (!state.check_auth(auth_header(parts))).then(|| unauthorized_response(state, parts))
+    (!state.check_auth_readonly(auth_header(parts))).then(|| unauthorized_response(state, parts))
 }
 
 fn unauthorized_response(state: &ApiState, parts: &axum::http::request::Parts) -> Response {
@@ -1814,17 +2620,34 @@ fn resolve_file_request(
     operation: Operation,
 ) -> Result<path_guard::Resolved, Response> {
     let path = if state.agent {
+        let Some(principal) = state.agent_principal(auth_header(parts)) else {
+            return Err(unauthorized_response(state, parts));
+        };
         let result = state
             .inner
             .access
             .get()
             .ok_or(ERR_NOT_AUTHORIZED)
-            .and_then(|access| access.resolve_agent_file(operation, root, relative));
+            .and_then(|access| {
+                access.resolve_agent_file_for(&principal, operation, root, relative)
+            });
         match result {
             Err(
                 ERR_NOT_AUTHORIZED | ERR_PROTECTED | ERR_REPARSE | path_guard::ERR_UNKNOWN_ROOT,
             ) => {
                 return Err(access_denied(state, parts));
+            }
+            Err(path_guard::ERR_ROOT_UNAVAILABLE) => {
+                return Err(respond(
+                    state,
+                    parts,
+                    503,
+                    json!({"error": path_guard::ERR_ROOT_UNAVAILABLE}),
+                    true,
+                    Some(root),
+                    Some(relative),
+                    None,
+                ));
             }
             result => result,
         }
@@ -1981,7 +2804,6 @@ fn write_sync(s: ApiState, parts: axum::http::request::Parts, body_json: Value) 
         );
     }
     let content = match body_json.get("content") {
-        None if !s.agent => "",
         Some(Value::String(value)) => value,
         _ => {
             return respond(
@@ -2032,16 +2854,74 @@ fn write_sync(s: ApiState, parts: axum::http::request::Parts, body_json: Value) 
             None,
         );
     }
+    // Ordinary commits can proceed together. A conditional commit excludes all
+    // writes inside this instance (including legacy requests and alternate spellings).
+    let if_version = s
+        .agent
+        .then(|| body_json.get("if_version"))
+        .flatten()
+        .filter(|value| !value.is_null());
+    let conditional = if_version.is_some();
+    let _ordinary = (!conditional).then(|| s.inner.file_commits.read().unwrap());
+    let _exclusive = conditional.then(|| s.inner.file_commits.write().unwrap());
+    if let Some(raw_expected) = if_version {
+        let failure = |code, message| {
+            respond(
+                &s,
+                &parts,
+                code,
+                json!({"error": message}),
+                true,
+                Some(root_name),
+                Some(rel),
+                None,
+            )
+        };
+        let Some(expected) = raw_expected
+            .as_str()
+            .filter(|v| {
+                v.strip_prefix("sha256-").is_some_and(|hex| {
+                    hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_hexdigit())
+                })
+            })
+            .map(str::to_ascii_lowercase)
+        else {
+            return failure(400, "invalid edit version");
+        };
+        let readable = match resolve_file_request(&s, &parts, root_name, rel, Operation::Read) {
+            Ok(target) if target.path == resolved.path => target,
+            Ok(_) => return failure(409, "path changed; retry"),
+            Err(response) => return response,
+        };
+        let file = match handle::read(&readable) {
+            Ok(file) => file,
+            Err(handle::Error::Missing) => return failure(412, "edit version changed; reread"),
+            Err(error) => return file_error(&s, &parts, root_name, rel, error, None),
+        };
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let max_verify = s.options().max_agent_read;
+        let mut hash = Sha256::new();
+        match std::io::copy(&mut file.take(max_verify.saturating_add(1)), &mut hash) {
+            Ok(n) if n <= max_verify && format!("sha256-{:x}", hash.finalize()) == expected => {}
+            Ok(_) => return failure(412, "edit version changed; reread"),
+            Err(error) => return file_error(&s, &parts, root_name, rel, error.into(), None),
+        }
+    }
     if let Err(error) = handle::write(&resolved, &data) {
         return file_error(&s, &parts, root_name, rel, error, None);
     }
     s.mark_index_dirty();
     let written = data.len() as u64;
+    let mut body = json!({"ok": true, "bytes": written});
+    if s.agent {
+        body["edit_version"] = json!(edit_version(&data));
+    }
     respond(
         &s,
         &parts,
         200,
-        json!({"ok": true, "bytes": written}),
+        body,
         true,
         Some(root_name),
         Some(rel),
@@ -2170,6 +3050,19 @@ fn not_found_sync(s: ApiState, parts: axum::http::request::Parts) -> Response {
                 None,
             )
         }
+        Gate::NotFound => {
+            s.hit(false);
+            respond(
+                &s,
+                &parts,
+                404,
+                json!({"error": "not found"}),
+                false,
+                None,
+                None,
+                None,
+            )
+        }
     }
 }
 
@@ -2217,6 +3110,8 @@ mod tests {
         roots.insert("r".to_string(), root.clone());
         let cfg = BridgeConfig {
             port: 0,
+            exec_concurrency_limit: crate::core::config::DEFAULT_EXEC_CONCURRENCY_LIMIT,
+            exec_memory_limit_mb: None,
             read_only,
             roots,
         };
@@ -2226,6 +3121,8 @@ mod tests {
             audit: audit_path,
         };
         let (state, _rx) = ApiState::new(cfg, tok.clone(), paths, options);
+        // 攻击矩阵针对旧版 /api 契约：按新前提显式开启兼容接口。
+        state.set_legacy_api_enabled(true);
         let app = router(state.clone());
         Env {
             dir,
@@ -2274,6 +3171,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_routes_are_not_found_until_explicitly_enabled() {
+        let mut opts = default_opts();
+        opts.rate_limit = 5;
+        let e = setup(false, opts);
+        e.state.set_legacy_api_enabled(false);
+        // 即使持有旧令牌，旧表面在未开启时也按不存在处理，且不污染文件活动统计。
+        let (code, _, _) = call(&e.app, "GET", "/api/health", Some(&e.token), "").await;
+        assert_eq!(code, 404);
+        let (code, _, _) = call(&e.app, "GET", "/api/list", Some(&e.token), "").await;
+        assert_eq!(code, 404);
+        let (code, _, _) = call(&e.app, "POST", "/api/mkdir", Some(&e.token), "{}").await;
+        assert_eq!(code, 404);
+        let stats = e.state.stats_snapshot();
+        assert_eq!(stats["total"], stats["completed"]);
+        assert_eq!(stats["file_activity"]["total"], 0);
+        // Agent 表面不受影响：仍按自身鉴权返回 401。
+        let (code, _, _) = call(&e.app, "GET", "/agent/v1/roots", Some(&e.token), "").await;
+        assert_eq!(code, 401);
+        // 未鉴权限流仍生效，防止关闭状态下匿名请求无节流刷写审计日志。
+        let (code, _, _) = call(&e.app, "GET", "/api/health", None, "").await;
+        assert_eq!(code, 404);
+        let (code, _, _) = call(&e.app, "GET", "/api/health", None, "").await;
+        assert_eq!(code, 429);
+        // 显式开启后，持有旧令牌的请求不受未鉴权限流影响，直接恢复 200。
+        e.state.set_legacy_api_enabled(true);
+        let (code, _, _) = call(&e.app, "GET", "/api/health", Some(&e.token), "").await;
+        assert_eq!(code, 200);
+    }
+
+    #[tokio::test]
+    async fn root_status_returns_minimal_non_sensitive_ok_and_enforces_rate_limit() {
+        let mut opts = default_opts();
+        opts.rate_limit = 3;
+        let e = setup(false, opts);
+        e.state.set_legacy_api_enabled(false);
+
+        // 1. 默认关闭旧版 /api 时，无鉴权 GET / 返回 200 极简状态，且不泄露版本、路径或令牌信息。
+        let res = e
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({"ok": true}));
+        assert!(body.get("version").is_none());
+        assert!(body.get("roots").is_none());
+
+        // 2. HEAD / 同样返回 200 与空响应体（带 no-store），且即使携带任意 Authorization 头也不泄露校验结果。
+        let head = e
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/")
+                    .header(header::AUTHORIZATION, "Bearer not-a-real-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let head_bytes = axum::body::to_bytes(head.into_body(), 4096).await.unwrap();
+        assert!(head_bytes.is_empty());
+
+        // 3. 非 GET/HEAD 方法（如 POST /）仍走未找到/不允许回退，保持既有封闭面。
+        let (post_code, post_body, _) = call(&e.app, "POST", "/", None, "{}").await;
+        assert_eq!(post_code, 404);
+        assert_eq!(post_body["error"], "not found");
+
+        // 4. 达到未鉴权限流上限后，GET / 返回 429 并附带 no-store，防止匿名探测绕过限流。
+        let limited = e
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            limited
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        // 5. 统计保持一致：2 次 200 公开探测不计入文件活动，也不误记为鉴权失败。
+        let stats = e.state.stats_snapshot();
+        assert_eq!(stats["total"], 4);
+        assert_eq!(stats["completed"], 4);
+        assert_eq!(stats["authed"], 0);
+        assert_eq!(stats["auth_failures"], 2);
+        assert_eq!(stats["file_activity"]["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn root_status_deduplicates_consecutive_200_audits_but_records_first_and_recovery() {
+        let mut opts = default_opts();
+        opts.rate_limit = 10;
+        let e = setup(false, opts);
+        e.state.set_legacy_api_enabled(false);
+
+        let root_audit_entries = || -> Vec<Value> {
+            e.state
+                .audit()
+                .recent(None, 50)
+                .entries
+                .into_iter()
+                .filter_map(|r| serde_json::from_str::<Value>(&r.text).ok())
+                .filter(|v| v["endpoint"] == "/")
+                .collect()
+        };
+
+        // 连续 3 次 GET / 200 只写 1 条审计记录，避免外部监控持续刷屏日志。
+        for _ in 0..3 {
+            let res = e
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        let after_gets = root_audit_entries();
+        assert_eq!(after_gets.len(), 1);
+        assert_eq!(after_gets[0]["method"], "GET");
+        assert_eq!(after_gets[0]["code"], 200);
+
+        // 首次 HEAD / 200 独立记录 1 条，连续重复同样去重。
+        for _ in 0..2 {
+            let res = e
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("HEAD")
+                        .uri("/")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        assert_eq!(root_audit_entries().len(), 2);
+
+        // 出现非 200（如 POST / -> 404）会记入审计并重置去重状态，后续恢复的 GET / 200 会重新记 1 条。
+        let (post_code, _, _) = call(&e.app, "POST", "/", None, "{}").await;
+        assert_eq!(post_code, 404);
+        let res = e
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let entries = root_audit_entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[2]["method"], "POST");
+        assert_eq!(entries[2]["code"], 404);
+        assert_eq!(entries[3]["method"], "GET");
+        assert_eq!(entries[3]["code"], 200);
+    }
+
+    #[tokio::test]
     async fn agent_routes_use_independent_credentials_and_per_operation_roots() {
         use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
         use crate::profile::{ProfileKind, RuntimeProfile};
@@ -2302,14 +3404,23 @@ mod tests {
 
         let (code, _, _) = call(&e.app, "GET", "/agent/v1/roots", Some(&e.token), "").await;
         assert_eq!(code, 401);
-        access
+        let agent_token = access
             .issue_agent_token(|key| e.state.audit().protect_secret(key))
             .unwrap();
-        let agent_token = access.agent_token().unwrap();
         let auth = Some(agent_token.as_str());
 
         let (code, _, _) = call(&e.app, "GET", "/api/health", auth, "").await;
         assert_eq!(code, 401);
+        let (code, health, _) = call(&e.app, "GET", "/agent/v1/health", auth, "").await;
+        assert_eq!(code, 200);
+        assert_eq!(health, json!({"ok": true, "version": "1"}));
+        assert_eq!(e.state.stats_snapshot()["file_activity"]["total"], 0);
+        assert_eq!(
+            call(&e.app, "GET", "/agent/v1/health", Some(&e.token), "")
+                .await
+                .0,
+            401
+        );
         let (code, roots, _) = call(&e.app, "GET", "/agent/v1/roots", auth, "").await;
         assert_eq!(code, 200);
         assert_eq!(
@@ -2417,7 +3528,7 @@ mod tests {
         .await;
         assert_eq!(code, 401);
 
-        access.revoke_agent_token().unwrap();
+        access.revoke_all_agent_tokens().unwrap();
         let (code, _, _) = call(&e.app, "GET", "/agent/v1/roots", auth, "").await;
         assert_eq!(code, 401);
         let (code, _, _) = call(&e.app, "GET", "/api/health", Some(&e.token), "").await;
@@ -2464,11 +3575,10 @@ mod tests {
     #[tokio::test]
     async fn traversal_matrix() {
         let e = setup(false, default_opts());
-        // 逃逸型：报错串与 Python 一致
+        // 逃逸型：报错串与 Python 一致（反斜杠分隔符仅在 Windows 上成立，见下）。
         for uri in [
             "/api/read?root=r&path=../../escape.txt",
             "/api/read?root=r&path=..%2f..%2fescape.txt",
-            "/api/read?root=r&path=..%5c..%5cescape.txt",
             "/api/read?root=r&path=%2e%2e%2f%2e%2e%2fescape.txt",
             "/api/read?root=r&path=..",
             "/api/write", // 见下：POST 用 body 测
@@ -2492,7 +3602,7 @@ mod tests {
         assert_eq!(c, 400);
         assert_eq!(v["error"], "invalid path");
         // 写入穿越
-        for path in ["../escape_write.txt", "..\\..\\escape_w.txt"] {
+        for path in ["../escape_write.txt"] {
             let body = json!({"root":"r","path":path,"content":"x"}).to_string();
             let (c, v, _) = call(&e.app, "POST", "/api/write", Some(&e.token), &body).await;
             assert_eq!(c, 400, "write {path}");
@@ -2503,13 +3613,43 @@ mod tests {
         assert!(!e.root.parent().unwrap().join("escape_w.txt").exists());
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn traversal_matrix_backslash() {
+        let e = setup(false, default_opts());
+        let uri = "/api/read?root=r&path=..%5c..%5cescape.txt";
+        let (c, v, _) = call(&e.app, "GET", uri, Some(&e.token), "").await;
+        assert_eq!(c, 400, "GET {uri}");
+        assert_eq!(v["error"], "path escapes root", "GET {uri}");
+        let body = json!({"root":"r","path":"..\\..\\escape_w.txt","content":"x"}).to_string();
+        let (c, v, _) = call(&e.app, "POST", "/api/write", Some(&e.token), &body).await;
+        assert_eq!(c, 400, "write backslash");
+        assert_eq!(v["error"], "path escapes root", "write backslash");
+        assert!(!e.root.parent().unwrap().join("escape_w.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn absolute_paths_rejected() {
+        let e = setup(false, default_opts());
+        let (c, v, _) = call(
+            &e.app,
+            "GET",
+            "/api/read?root=r&path=%2fetc%2fpasswd",
+            Some(&e.token),
+            "",
+        )
+        .await;
+        assert_eq!(c, 400);
+        assert_eq!(v["error"], "path must be relative");
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn absolute_unc_device_paths() {
         let e = setup(false, default_opts());
         for path in [
             "C:\\Windows\\win.ini",
             "C:/Windows/win.ini",
-            "/etc/passwd",
             "\\\\127.0.0.1\\c$\\Windows\\win.ini",
             "\\\\.\\C:\\Windows\\win.ini",
             "\\\\?\\C:\\Windows\\win.ini",
@@ -2521,6 +3661,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn reserved_device_names() {
         let e = setup(false, default_opts());
@@ -2534,6 +3675,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn ads_and_trailing_dot_space() {
         let e = setup(false, default_opts());
@@ -2589,7 +3731,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&e.root).unwrap().count(), 1);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     fn link_fixture(e: &Env) -> PathBuf {
         let outside = e.root.parent().unwrap().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
@@ -2597,8 +3739,8 @@ mod tests {
         outside
     }
 
-    /// 重解析点必须被授权闸门挡住：读取与写入都不得触及根外文件。
-    #[cfg(windows)]
+    /// 重解析点/符号链接必须被授权闸门挡住：读取与写入都不得触及根外文件。
+    #[cfg(any(windows, unix))]
     async fn assert_link_rejected(e: &Env, kind: &str, outside: &Path) {
         let uri = format!("/api/list?root=r&path={kind}");
         let (code, _, _) = call(&e.app, "GET", &uri, Some(&e.token), "").await;
@@ -2668,6 +3810,32 @@ mod tests {
         }
         assert_link_rejected(&e, "symlink", &outside).await;
         std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_escape() {
+        let e = setup(false, default_opts());
+        let outside = link_fixture(&e);
+        let link = e.root.join("symlink");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_link_rejected(&e, "symlink", &outside).await;
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_allows_windows_reserved_and_colon_filenames() {
+        let e = setup(false, default_opts());
+        for name in ["CON.txt", "note:2026.md"] {
+            let body = json!({"root":"r","path":name,"content":"ok"}).to_string();
+            let (c, _, _) = call(&e.app, "POST", "/api/write", Some(&e.token), &body).await;
+            assert_eq!(c, 200, "write {name}");
+            let uri = format!("/api/read?root=r&path={}", urlencode(name));
+            let (c, v, _) = call(&e.app, "GET", &uri, Some(&e.token), "").await;
+            assert_eq!(c, 200, "read {name}");
+            assert_eq!(v["content"], "ok");
+        }
     }
 
     // ---- 读写功能矩阵 ----
@@ -2807,6 +3975,237 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conditional_writes_preserve_first_edit_and_return_next_version() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-cond-test-{}", token::generate()));
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        profile.initialize_development().unwrap();
+        let fixture = home.join("files");
+        let (access, error) = AccessRuntime::open(&profile);
+        assert_eq!(error, None);
+        e.state.attach_access(access.clone());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("fixture".into(), fixture.clone())].into(),
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.save(policy, false).unwrap();
+        let key = access.issue_agent_token(|_| {}).unwrap();
+
+        std::fs::write(fixture.join("edit"), "base").unwrap();
+        let (code, read, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/read?root=fixture&path=edit",
+            Some(&key),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let initial_version = read["edit_version"].as_str().unwrap().to_owned();
+
+        let edit = |s: &str, v: &str| {
+            json!({"root": "fixture", "path": "edit", "content": s, "if_version": v}).to_string()
+        };
+        let (a, b) = (
+            edit("aaaa", &initial_version),
+            edit("bbbb", &initial_version),
+        );
+        let (first, second) = tokio::join!(
+            call(&e.app, "POST", "/agent/v1/write", Some(&key), &a),
+            call(&e.app, "POST", "/agent/v1/write", Some(&key), &b)
+        );
+        assert!(matches!((first.0, second.0), (200, 412) | (412, 200)));
+        let winner = if first.0 == 200 { &first.1 } else { &second.1 };
+        let expected_text = if first.0 == 200 { "aaaa" } else { "bbbb" };
+        assert_eq!(
+            std::fs::read_to_string(fixture.join("edit")).unwrap(),
+            expected_text
+        );
+        let next_version = winner["edit_version"].as_str().unwrap().to_owned();
+        assert_ne!(next_version, initial_version);
+
+        // Chained edit using the edit_version returned by write (and case-insensitive hex).
+        let uppercase_hex = format!(
+            "sha256-{}",
+            next_version
+                .strip_prefix("sha256-")
+                .unwrap()
+                .to_ascii_uppercase()
+        );
+        let (code, chained, _) = call(
+            &e.app,
+            "POST",
+            "/agent/v1/write",
+            Some(&key),
+            &edit("cccc", &uppercase_hex),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            std::fs::read_to_string(fixture.join("edit")).unwrap(),
+            "cccc"
+        );
+        assert_eq!(
+            chained["edit_version"].as_str().unwrap(),
+            edit_version(b"cccc")
+        );
+
+        // Explicit null if_version is treated as an unconditional write; malformed values fail 400.
+        let null_body =
+            json!({"root": "fixture", "path": "edit", "content": "dddd", "if_version": null})
+                .to_string();
+        assert_eq!(
+            call(&e.app, "POST", "/agent/v1/write", Some(&key), &null_body)
+                .await
+                .0,
+            200
+        );
+        let bad_body =
+            json!({"root": "fixture", "path": "edit", "content": "eeee", "if_version": "bad"})
+                .to_string();
+        assert_eq!(
+            call(&e.app, "POST", "/agent/v1/write", Some(&key), &bad_body)
+                .await
+                .0,
+            400
+        );
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn same_size_local_edit_with_restored_timestamp_invalidates_edit_version() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-mtime-test-{}", token::generate()));
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        profile.initialize_development().unwrap();
+        let root = home.join("files");
+        let (access, error) = AccessRuntime::open(&profile);
+        assert_eq!(error, None);
+        e.state.attach_access(access.clone());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("fixture".into(), root.clone())].into(),
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.save(policy, false).unwrap();
+        let key = access.issue_agent_token(|_| {}).unwrap();
+
+        let path = root.join("edit");
+        std::fs::write(&path, b"base").unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let (_, read, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/read?root=fixture&path=edit",
+            Some(&key),
+            "",
+        )
+        .await;
+        std::fs::write(&path, b"disk").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let body = json!({
+            "root": "fixture",
+            "path": "edit",
+            "content": "client",
+            "if_version": read["edit_version"]
+        })
+        .to_string();
+        assert_eq!(
+            call(&e.app, "POST", "/agent/v1/write", Some(&key), &body)
+                .await
+                .0,
+            412
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"disk");
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn agent_health_is_constant_above_root_response_limits() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-health-test-{}", token::generate()));
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        profile.initialize_development().unwrap();
+        let fixture = home.join("files");
+        let (access, error) = AccessRuntime::open(&profile);
+        assert_eq!(error, None);
+        e.state.attach_access(access.clone());
+
+        let mut policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        for n in 0..400 {
+            let path = fixture.join(n.to_string());
+            std::fs::create_dir(&path).unwrap();
+            policy.roots.insert(
+                format!("authorized-folder-{:04}-{}", n, "x".repeat(36)),
+                path,
+            );
+        }
+        access.save(policy, false).unwrap();
+        let key = access.issue_agent_token(|_| {}).unwrap();
+
+        let (code, roots, _) = call(&e.app, "GET", "/agent/v1/roots", Some(&key), "").await;
+        assert_eq!(code, 200);
+        assert!(serde_json::to_vec(&roots).unwrap().len() > 65536);
+
+        let (code, health, _) = call(&e.app, "GET", "/agent/v1/health", Some(&key), "").await;
+        assert_eq!(code, 200);
+        assert_eq!(health, json!({"ok": true, "version": "1"}));
+        assert_eq!(e.state.stats_snapshot()["file_activity"]["total"], 0);
+        assert!(matches_agent_health(&health));
+        assert!(!matches_agent_health(&roots));
+        assert!(!matches_agent_health(
+            &json!({"ok": true, "version": "0.3"})
+        ));
+
+        let (code, compact, _) =
+            call(&e.app, "GET", "/api/health?compact=1", Some(&e.token), "").await;
+        assert_eq!(code, 200);
+        assert_eq!(compact, json!({"ok": true, "version": VERSION}));
+        assert!(compact.get("roots").is_none());
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
     async fn health_probes_stay_audited_without_changing_file_activity() {
         let e = setup(false, default_opts());
         call(&e.app, "GET", "/api/health", Some(&e.token), "").await;
@@ -2897,6 +4296,92 @@ mod tests {
             .map(|entry| entry["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["A-dir", "z-dir", "a.txt"]);
+    }
+
+    #[tokio::test]
+    async fn list_keeps_the_first_entries_of_a_directory_far_above_the_limit() {
+        let e = setup(
+            false,
+            ApiOptions {
+                list_max: 5,
+                ..default_opts()
+            },
+        );
+        // Far more entries than the limit, so the bounded selection runs
+        // several times while the directory is enumerated.
+        for index in (0..60).rev() {
+            std::fs::write(e.root.join(format!("f{index:02}.txt")), b"x").unwrap();
+        }
+        for name in ["d2", "D1"] {
+            std::fs::create_dir(e.root.join(name)).unwrap();
+        }
+        let (code, list, _) =
+            call(&e.app, "GET", "/api/list?root=r&path=", Some(&e.token), "").await;
+        assert_eq!(code, 200);
+        assert_eq!(list["truncated"], true);
+        let names: Vec<_> = list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["D1", "d2", "f00.txt", "f01.txt", "f02.txt"]);
+
+        // Exactly at the limit nothing is cut and nothing is reported as cut.
+        let exact = e.root.join("exact");
+        std::fs::create_dir(&exact).unwrap();
+        for index in 0..5 {
+            std::fs::write(exact.join(format!("g{index}.txt")), b"x").unwrap();
+        }
+        let (code, list, _) = call(
+            &e.app,
+            "GET",
+            "/api/list?root=r&path=exact",
+            Some(&e.token),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(list["truncated"], false);
+        assert_eq!(list["entries"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn oversized_paths_are_rejected() {
+        let e = setup(false, default_opts());
+        // Megabytes of path text inside an otherwise valid write request.
+        let huge = "a/".repeat(1024 * 1024);
+        let body = json!({"root": "r", "path": huge, "content": "x"}).to_string();
+        let (code, response, _) = call(&e.app, "POST", "/api/write", Some(&e.token), &body).await;
+        assert_eq!(code, 400);
+        assert_eq!(response["error"], "invalid path");
+
+        let (_fixture, agent_token) = setup_agent_file_grant(&e);
+        let body = json!({"root": "fixture", "path": huge, "content": "x"}).to_string();
+        let (code, response, _) =
+            call(&e.app, "POST", "/agent/v1/write", Some(&agent_token), &body).await;
+        assert_eq!(code, 400);
+        assert_eq!(response["error"], "invalid path");
+    }
+
+    #[test]
+    fn unauth_rate_table_prunes_expired_and_enforces_hard_cap() {
+        let e = setup(false, default_opts());
+        {
+            let mut map = e.state.inner.rate.lock().unwrap();
+            let active = Instant::now();
+            for i in 0..RATE_TABLE_HARD_LIMIT {
+                map.insert(format!("198.51.100.{i}"), (active, 1));
+            }
+        }
+        assert!(
+            !allow_unauth(&e.state, "203.0.113.99"),
+            "unknown caller must be fail-closed once hard cap is saturated"
+        );
+        assert_eq!(
+            e.state.inner.rate.lock().unwrap().len(),
+            RATE_TABLE_HARD_LIMIT
+        );
     }
 
     #[tokio::test]
@@ -3141,10 +4626,44 @@ mod tests {
         };
         access.validate(&policy).unwrap();
         access.save(policy, false).unwrap();
-        access
+        let key = access
             .issue_agent_token(|key| e.state.audit().protect_secret(key))
             .unwrap();
-        (fixture, access.agent_token().unwrap())
+        (fixture, key)
+    }
+
+    #[tokio::test]
+    async fn explicit_content_is_required_on_both_write_routes() {
+        for agent in [false, true] {
+            let e = setup(false, default_opts());
+            let (root, key, alias, route) = if agent {
+                let (root, key) = setup_agent_file_grant(&e);
+                (root, key, "fixture", "/agent/v1/write")
+            } else {
+                (e.root.clone(), e.token.clone(), "r", "/api/write")
+            };
+            for encoding in ["text", "base64"] {
+                let file = root.join("keep");
+                std::fs::write(&file, b"keep").unwrap();
+                for path in ["keep", "absent"] {
+                    let body = json!({"root":alias,"path":path,"encoding":encoding});
+                    assert_eq!(
+                        call(&e.app, "POST", route, Some(&key), &body.to_string())
+                            .await
+                            .0,
+                        400
+                    );
+                }
+                assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+                assert!(!root.join("absent").exists());
+                let body = json!({"root":alias,"path":"keep","encoding":encoding,"content":""});
+                let (code, response, _) =
+                    call(&e.app, "POST", route, Some(&key), &body.to_string()).await;
+                assert_eq!(code, 200);
+                assert_eq!(response["bytes"], 0);
+                assert_eq!(std::fs::metadata(file).unwrap().len(), 0);
+            }
+        }
     }
 
     #[tokio::test]
@@ -3353,10 +4872,9 @@ mod tests {
         };
         access.validate(&policy).unwrap();
         access.save(policy, false).unwrap();
-        access
+        let agent_token = access
             .issue_agent_token(|key| e.state.audit().protect_secret(key))
             .unwrap();
-        let agent_token = access.agent_token().unwrap();
 
         // 1. Legacy /api/read still enforces max_read (1024)
         let (code, body, _) = call(
@@ -3576,6 +5094,748 @@ mod tests {
         assert_eq!(body["chunked_supported"], true);
         assert_eq!(body["raw_supported"], true);
         assert_eq!(body["recommended_raw_limit"], 2048);
+    }
+
+    #[tokio::test]
+    async fn multi_tokens_enforce_scoped_permissions_identity_sync_health_probe_and_audit() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use super::super::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-multi-tok-{}", token::generate()));
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        profile.initialize_development().unwrap();
+        let work = home.join("files");
+        let other = home.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(work.join("shared.txt"), "work-content").unwrap();
+        std::fs::write(other.join("shared.txt"), "other-content").unwrap();
+
+        let (access, error) = AccessRuntime::open(&profile);
+        assert!(error.is_none());
+        e.state.attach_access(access.clone());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [
+                ("work".into(), work.clone()),
+                ("other".into(), other.clone()),
+            ]
+            .into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.validate(&policy).unwrap();
+        access.save(policy, false).unwrap();
+
+        // Token A: read+search only, restricted to "work"
+        let tok_a = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "readonly-work".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                    },
+                    roots: Some(["work".into()].into()),
+                },
+                false,
+                |s| e.state.audit().protect_secret(s),
+            )
+            .unwrap();
+        // Token B: full access across all roots
+        let tok_b = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "writer-all".into(),
+                    scopes: AgentTokenScopes::default(),
+                    roots: None,
+                },
+                false,
+                |s| e.state.audit().protect_secret(s),
+            )
+            .unwrap();
+
+        // 1. /roots reflects each token's effective intersection
+        let (code, roots_a, _) =
+            call(&e.app, "GET", "/agent/v1/roots", Some(&tok_a.secret), "").await;
+        assert_eq!(code, 200);
+        assert_eq!(roots_a["exec"], false);
+        assert_eq!(
+            roots_a["roots"],
+            json!({"search": ["work"], "read": ["work"], "write": []})
+        );
+        let (code, roots_b, _) =
+            call(&e.app, "GET", "/agent/v1/roots", Some(&tok_b.secret), "").await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            roots_b["roots"],
+            json!({"search": ["other", "work"], "read": ["other", "work"], "write": ["other", "work"]})
+        );
+
+        // 2. Token A cannot read "other" or write "work", while Token B can
+        assert_eq!(
+            call(
+                &e.app,
+                "GET",
+                "/agent/v1/read?root=other&path=shared.txt",
+                Some(&tok_a.secret),
+                ""
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            call(
+                &e.app,
+                "POST",
+                "/agent/v1/write",
+                Some(&tok_a.secret),
+                r#"{"root":"work","path":"shared.txt","content":"nope"}"#
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            call(
+                &e.app,
+                "GET",
+                "/agent/v1/read?root=work&path=shared.txt",
+                Some(&tok_a.secret),
+                ""
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            call(
+                &e.app,
+                "POST",
+                "/agent/v1/write",
+                Some(&tok_b.secret),
+                r#"{"root":"other","path":"shared.txt","content":"ok"}"#
+            )
+            .await
+            .0,
+            200
+        );
+
+        // 3. Search is isolated per token root scope
+        let (code, search_a, _) = call(
+            &e.app,
+            "POST",
+            "/agent/v1/search",
+            Some(&tok_a.secret),
+            r#"{"name":"shared.txt"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(search_a["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(search_a["hits"][0]["root"], "work");
+
+        let (code, search_b, _) = call(
+            &e.app,
+            "POST",
+            "/agent/v1/search",
+            Some(&tok_b.secret),
+            r#"{"name":"shared.txt"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(search_b["hits"].as_array().unwrap().len(), 2);
+
+        // 4. Client identity sync updates muse_name only (never note/scopes), rejects spoof chars & rate-limits
+        let (code, id1, _) = call(
+            &e.app,
+            "POST",
+            "/agent/v1/client/identity",
+            Some(&tok_a.secret),
+            r#"{"name":"Muse-Alpha"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(id1["name"], "Muse-Alpha");
+        assert_eq!(id1["previous_name"], Value::Null);
+        assert_eq!(id1["changed"], true);
+
+        let (code, id2, _) = call(
+            &e.app,
+            "POST",
+            "/agent/v1/client/identity",
+            Some(&tok_a.secret),
+            r#"{"name":"Muse-Beta"}"#,
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(id2["name"], "Muse-Beta");
+        assert_eq!(id2["previous_name"], "Muse-Alpha");
+        assert_eq!(id2["changed"], true);
+
+        // Note remains untouched and write stays forbidden
+        let view_a = access
+            .agent_token_views(false)
+            .into_iter()
+            .find(|v| v.id == tok_a.token.id)
+            .unwrap();
+        assert_eq!(view_a.muse_name.as_deref(), Some("Muse-Beta"));
+        assert_eq!(view_a.previous_muse_name.as_deref(), Some("Muse-Alpha"));
+        assert_eq!(view_a.note, "readonly-work");
+        assert_eq!(
+            call(
+                &e.app,
+                "POST",
+                "/agent/v1/write",
+                Some(&tok_a.secret),
+                r#"{"root":"work","path":"shared.txt","content":"still-nope"}"#
+            )
+            .await
+            .0,
+            403
+        );
+
+        // BiDi spoof char rejected 400
+        assert_eq!(
+            call(
+                &e.app,
+                "POST",
+                "/agent/v1/client/identity",
+                Some(&tok_a.secret),
+                "{\"name\":\"\u{202E}admin\"}",
+            )
+            .await
+            .0,
+            400
+        );
+
+        // Rate limit after 5 updates in 60s
+        for idx in 3..=5 {
+            let body = json!({"name": format!("Muse-{idx}")}).to_string();
+            assert_eq!(
+                call(
+                    &e.app,
+                    "POST",
+                    "/agent/v1/client/identity",
+                    Some(&tok_a.secret),
+                    &body
+                )
+                .await
+                .0,
+                200
+            );
+        }
+        assert_eq!(
+            call(
+                &e.app,
+                "POST",
+                "/agent/v1/client/identity",
+                Some(&tok_a.secret),
+                r#"{"name":"Muse-6"}"#
+            )
+            .await
+            .0,
+            429
+        );
+
+        // 5. Memory-only health probe works ONLY on /agent/v1/health and clears on drop
+        let (probe_secret, probe_guard) = access.begin_health_probe();
+        assert_eq!(
+            call(&e.app, "GET", "/agent/v1/health", Some(&probe_secret), "")
+                .await
+                .0,
+            200
+        );
+        for forbidden_route in [
+            ("GET", "/agent/v1/roots", ""),
+            ("GET", "/agent/v1/read?root=work&path=shared.txt", ""),
+            ("POST", "/agent/v1/search", r#"{"name":"shared.txt"}"#),
+            ("POST", "/agent/v1/client/identity", r#"{"name":"probe"}"#),
+        ] {
+            assert_eq!(
+                call(
+                    &e.app,
+                    forbidden_route.0,
+                    forbidden_route.1,
+                    Some(&probe_secret),
+                    forbidden_route.2
+                )
+                .await
+                .0,
+                401
+            );
+        }
+        drop(probe_guard);
+        assert_eq!(
+            call(&e.app, "GET", "/agent/v1/health", Some(&probe_secret), "")
+                .await
+                .0,
+            401
+        );
+
+        // 6. Audit log records token_id & token_name and never leaks raw secrets
+        let audit = std::fs::read_to_string(&e.state.paths().audit).unwrap();
+        assert!(audit.contains("Muse-Beta (readonly-work)"));
+        assert!(audit.contains("writer-all"));
+        assert!(!audit.contains(&tok_a.secret));
+        assert!(!audit.contains(&tok_b.secret));
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn agent_health_probe_audit_logs_state_changes_and_failures_without_repeating_steady_200s()
+     {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-health-dedup-{}", token::generate()));
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        profile.initialize_development().unwrap();
+        let (access, error) = AccessRuntime::open(&profile);
+        assert!(error.is_none());
+        e.state.attach_access(access.clone());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), home.join("files"))].into(),
+            read: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.save(policy, false).unwrap();
+        let agent_key = access.issue_agent_token(|_| {}).unwrap();
+
+        // 连续多次内部 probe 200 仅首条落盘；即使中间夹杂文件读请求也不重复落盘
+        for _ in 0..3 {
+            let (probe_secret, _guard) = access.begin_health_probe();
+            assert_eq!(
+                call(&e.app, "GET", "/agent/v1/health", Some(&probe_secret), "")
+                    .await
+                    .0,
+                200
+            );
+        }
+        assert_eq!(
+            call(&e.app, "GET", "/agent/v1/roots", Some(&agent_key), "")
+                .await
+                .0,
+            200
+        );
+        let (probe_secret, _guard) = access.begin_health_probe();
+        assert_eq!(
+            call(&e.app, "GET", "/agent/v1/health", Some(&probe_secret), "")
+                .await
+                .0,
+            200
+        );
+        // 外部 token 连续 200 也仅首次落盘；失败（401）必落盘且恢复 200 后重新落盘
+        for _ in 0..3 {
+            assert_eq!(
+                call(&e.app, "GET", "/agent/v1/health", Some(&agent_key), "")
+                    .await
+                    .0,
+                200
+            );
+        }
+        assert_eq!(
+            call(&e.app, "GET", "/agent/v1/health", None, "").await.0,
+            401
+        );
+        assert_eq!(
+            call(&e.app, "GET", "/agent/v1/health", Some(&agent_key), "")
+                .await
+                .0,
+            200
+        );
+
+        let entries: Vec<Value> = e
+            .state
+            .audit()
+            .recent(None, 1000)
+            .entries
+            .into_iter()
+            .map(|r| serde_json::from_str(&r.text).unwrap())
+            .collect();
+        let health_codes: Vec<(Option<String>, u64)> = entries
+            .iter()
+            .filter(|v| v["endpoint"] == "/agent/v1/health")
+            .map(|v| {
+                (
+                    v["token_id"].as_str().map(str::to_owned),
+                    v["code"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        // 预期：1 次内部 probe 200 + 1 次 token 初始 200 + 1 次未鉴权 401 + 1 次失败后恢复 token 200
+        assert_eq!(
+            health_codes
+                .iter()
+                .filter(|(id, c)| id.is_none() && *c == 200)
+                .count(),
+            1
+        );
+        assert_eq!(
+            health_codes
+                .iter()
+                .filter(|(id, c)| id.is_some() && *c == 200)
+                .count(),
+            2
+        );
+        assert_eq!(health_codes.iter().filter(|(_, c)| *c == 401).count(), 1);
+
+        // /agent/v1/connection 拒绝未鉴权请求与一次性 health_probe
+        assert_eq!(
+            call(&e.app, "GET", "/agent/v1/connection", None, "")
+                .await
+                .0,
+            401
+        );
+        assert_eq!(
+            call(
+                &e.app,
+                "GET",
+                "/agent/v1/connection",
+                Some(&probe_secret),
+                ""
+            )
+            .await
+            .0,
+            401
+        );
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn agent_logs_enforces_scope_isolation_sanitization_and_caps() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use super::super::access_runtime::AccessRuntime;
+        use super::super::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use super::super::audit::{MAX_AGENT_LOGS_BYTES, RuntimeLogCategory};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-logs-test-{}", token::generate()));
+        let work_dir = home.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(work_dir.join("hello.txt"), "hi").unwrap();
+
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work_dir.clone())].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Off,
+            ..Default::default()
+        };
+        access.validate(&policy).unwrap();
+        access.save(policy, false).unwrap();
+        e.state.attach_access(access.clone());
+
+        let runtime_logs = Arc::new(Audit::runtime(home.join("server.log")));
+        e.state.attach_runtime_logs(runtime_logs.clone());
+
+        // Default token has logs=false
+        let tok_default = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "default-no-logs".into(),
+                    scopes: AgentTokenScopes::default(),
+                    roots: None,
+                },
+                false,
+                |s| {
+                    e.state.audit().protect_secret(s);
+                    runtime_logs.protect_secret(s);
+                },
+            )
+            .unwrap();
+
+        // Token A: read-only scopes (diagnostic logs are built-in for every active token)
+        let tok_a = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "diag-a".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                    },
+                    roots: None,
+                },
+                false,
+                |s| {
+                    e.state.audit().protect_secret(s);
+                    runtime_logs.protect_secret(s);
+                },
+            )
+            .unwrap();
+
+        // 1. Unauthenticated and health probe are rejected (401)
+        assert_eq!(call(&e.app, "GET", "/agent/v1/logs", None, "").await.0, 401);
+        let (probe_secret, _probe_guard) = access.begin_health_probe();
+        assert_eq!(
+            call(&e.app, "GET", "/agent/v1/logs", Some(&probe_secret), "")
+                .await
+                .0,
+            401
+        );
+
+        // 2. Active tokens can query their own isolated diagnostic logs by default; /roots advertises logs=true
+        let (code, _, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/logs",
+            Some(&tok_default.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (_, roots_default, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/roots",
+            Some(&tok_default.secret),
+            "",
+        )
+        .await;
+        assert_eq!(roots_default["logs"], true);
+        let (_, roots_a, _) = call(&e.app, "GET", "/agent/v1/roots", Some(&tok_a.secret), "").await;
+        assert_eq!(roots_a["logs"], true);
+
+        // 3. Generate mixed audit records: tok_default, tok_a, /approval/*, /internal/timed-grant, /agent/v1/exec
+        assert_eq!(
+            call(
+                &e.app,
+                "GET",
+                "/agent/v1/read?root=work&path=hello.txt",
+                Some(&tok_default.secret),
+                ""
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            call(
+                &e.app,
+                "GET",
+                "/agent/v1/read?root=work&path=missing.txt",
+                Some(&tok_a.secret),
+                ""
+            )
+            .await
+            .0,
+            404
+        );
+        // Synthetic /approval/* record (must NEVER appear)
+        e.state.audit().record(&AuditEntry {
+            ts: now_iso(),
+            client: "remote_approval".into(),
+            method: "POST".into(),
+            endpoint: Some("/approval/api/approvals/decide".into()),
+            authed: true,
+            root: None,
+            path: Some("apr_secret_123:AllowOnce".into()),
+            code: 200,
+            bytes: None,
+            search_backend: None,
+            search_ms: None,
+            token_id: Some(tok_a.token.id.clone()),
+            token_name: Some("diag-a".into()),
+            actor: Some("remote_web:dev_999 (PrivatePhone)".into()),
+            error: None,
+        });
+        // Synthetic /internal/timed-grant record (must NEVER appear)
+        e.state.audit().record(&AuditEntry {
+            ts: now_iso(),
+            client: "remote_web".into(),
+            method: "POST".into(),
+            endpoint: Some("/internal/timed-grant".into()),
+            authed: true,
+            root: None,
+            path: Some("timed_grant_enabled (full)".into()),
+            code: 200,
+            bytes: None,
+            search_backend: None,
+            search_ms: None,
+            token_id: Some(tok_a.token.id.clone()),
+            token_name: Some("diag-a".into()),
+            actor: Some("remote_web:dev_999 (PrivatePhone)".into()),
+            error: None,
+        });
+        // Synthetic exec record for tok_a with remote_web actor (actor device id/label must be stripped!)
+        e.state.audit().record(&AuditEntry {
+            ts: now_iso(),
+            client: "remote_web".into(),
+            method: "POST".into(),
+            endpoint: Some("/agent/v1/exec".into()),
+            authed: true,
+            root: Some("work".into()),
+            path: Some("proj :: [approved_once] cargo test -> Completed".into()),
+            code: 200,
+            bytes: None,
+            search_backend: None,
+            search_ms: None,
+            token_id: Some(tok_a.token.id.clone()),
+            token_name: Some("diag-a".into()),
+            actor: Some("remote_web:dev_999 (PrivatePhone)".into()),
+            error: None,
+        });
+
+        // 4. Runtime logs: untagged admin/device entries vs whitelisted diagnostic categories
+        runtime_logs.runtime_entry("info", "已更新远程审批设备信息（dev_secret_phone）");
+        runtime_logs.runtime_event(
+            RuntimeLogCategory::Internal,
+            "warning",
+            "内部令牌操作：default-no-logs",
+        );
+        runtime_logs.runtime_event(
+            RuntimeLogCategory::Tunnel,
+            "warning",
+            &format!(
+                "隧道探测失败：https://my-host.ts.net:8443 转发 127.0.0.1:18790 工具 C:\\Program Files\\Tailscale\\tailscale.exe 令牌 {}",
+                tok_default.secret
+            ),
+        );
+        runtime_logs.runtime_event(RuntimeLogCategory::Index, "info", "搜索索引已清除");
+
+        // 5. Query combined logs as tok_a
+        let (code, body, _) = call(&e.app, "GET", "/agent/v1/logs", Some(&tok_a.secret), "").await;
+        assert_eq!(code, 200);
+        let dumped = body.to_string();
+        assert!(!dumped.contains("hello.txt"), "leaked other token audit");
+        assert!(!dumped.contains("apr_secret_123"), "leaked /approval audit");
+        assert!(
+            !dumped.contains("timed_grant_enabled"),
+            "leaked timed-grant"
+        );
+        assert!(!dumped.contains("dev_999"), "leaked remote device id");
+        assert!(
+            !dumped.contains("PrivatePhone"),
+            "leaked remote device label"
+        );
+        assert!(
+            !dumped.contains("dev_secret_phone"),
+            "leaked untagged runtime"
+        );
+        assert!(
+            !dumped.contains("default-no-logs"),
+            "leaked internal category"
+        );
+        assert!(!dumped.contains("my-host.ts.net"), "leaked private URL");
+        assert!(!dumped.contains("127.0.0.1:18790"), "leaked local port");
+        assert!(!dumped.contains("Program Files"), "leaked host path");
+        assert!(!dumped.contains(&tok_default.secret), "leaked secret token");
+        assert!(dumped.contains("missing.txt"));
+        assert!(dumped.contains("[url]"));
+        assert!(dumped.contains("[local]"));
+        assert!(dumped.contains("[path]"));
+        assert!(dumped.contains("\"actor_kind\":\"remote_web\""));
+        assert!(dumped.contains("搜索索引已清除"));
+        let read_404 = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "audit" && item["code"] == 404)
+            .expect("404 audit entry present");
+        assert_eq!(read_404["error"].as_str(), Some("not a file"));
+        let exec_200 = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "audit" && item["code"] == 200)
+            .expect("200 audit entry present");
+        assert!(exec_200.get("error").is_none());
+
+        // 6. Query filters: errors_only, kind, invalid params
+        let (code, err_only, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/logs?kind=all&errors_only=1",
+            Some(&tok_a.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let entries = err_only["entries"].as_array().unwrap();
+        assert!(entries.iter().all(|item| {
+            if item["kind"] == "audit" {
+                item["code"].as_u64().unwrap_or(0) >= 400
+            } else {
+                matches!(item["level"].as_str(), Some("warning" | "error"))
+            }
+        }));
+        assert_eq!(
+            call(
+                &e.app,
+                "GET",
+                "/agent/v1/logs?kind=bogus",
+                Some(&tok_a.secret),
+                ""
+            )
+            .await
+            .0,
+            400
+        );
+        assert_eq!(
+            call(
+                &e.app,
+                "GET",
+                "/agent/v1/logs?limit=0",
+                Some(&tok_a.secret),
+                ""
+            )
+            .await
+            .0,
+            400
+        );
+
+        // 7. Limit capping (max 50) & 32 KiB byte cap with truncated=true
+        let big_msg = "X".repeat(600);
+        for idx in 0..80 {
+            runtime_logs.runtime_event(
+                RuntimeLogCategory::Health,
+                "warning",
+                &format!("burst-{idx}-{big_msg}"),
+            );
+        }
+        let (code, capped, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/logs?kind=runtime&limit=999",
+            Some(&tok_a.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(capped["limit"], 50);
+        assert_eq!(capped["truncated"], true);
+        assert!(capped["entries"].as_array().unwrap().len() <= 50);
+        assert!(serde_json::to_vec(&capped).unwrap().len() <= MAX_AGENT_LOGS_BYTES);
+
+        let _ = std::fs::remove_dir_all(home);
     }
 
     fn urlencode(s: &str) -> String {

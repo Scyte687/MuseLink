@@ -12,35 +12,60 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  source:
+    name: Verify release tag and package versions
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Resolve immutable release source
+        id: resolve
+        shell: pwsh
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+          PUSH_SHA: ${{ github.event_name == 'push' && github.event.after || '' }}
+        run: |
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:DISPATCH_TAG } else { $env:GITHUB_REF_NAME }
+          $source = & ./muse-connector/scripts/resolve-release-source.ps1 -Tag $tag -EventCommit $env:PUSH_SHA
+          git checkout --detach $source.Commit
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -cne $source.Commit) { throw 'Wrong release checkout.' }
+          & ./muse-connector/scripts/generate-release-notes.ps1 -ValidateSync -Tag $source.Tag
+          if ($LASTEXITCODE -ne 0) { throw 'Changelog verification failed.' }
+          "tag=$($source.Tag)", "version=$($source.Version)", "commit=$($source.Commit)" >> $env:GITHUB_OUTPUT
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:GITHUB_SHA -cne $source.Commit) {
+            Write-Host "::notice::Dispatch ref ($env:GITHUB_REF @ $env:GITHUB_SHA) differs from release tag $($source.Tag) ($($source.Commit)); all release jobs are pinned to $($source.Commit)."
+          }
+
   build-windows:
+    needs: source
     name: Build & sign Windows (x64)
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: windows-latest
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
       MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS: "1"
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Resolve release tag
-        id: meta
-        shell: pwsh
-        run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          if ($tag -notmatch '^v\d+\.\d+\.\d+') {
-            throw "Invalid release tag: $tag"
-          }
-          $version = $tag.TrimStart('v')
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - name: Verify checked-out source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "${{ needs.source.outputs.commit }}"
 
       - name: Verify updater signing secret
         shell: pwsh
@@ -62,12 +87,12 @@ jobs:
           New-ItemProperty -LiteralPath $key -Name AllowDevelopmentWithoutDevLicense -PropertyType DWord -Value 1 -Force | Out-Null
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11.7.0
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: pnpm
@@ -93,16 +118,17 @@ jobs:
       - name: Build connector binary
         run: pnpm -C muse-connector tauri build --no-bundle --ci
 
-      - name: Package Windows portable zip and signed NSIS installer
+      - name: Package Windows portable zip and NSIS installer
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          $version = "${{ steps.meta.outputs.version }}"
+          $version = "${{ needs.source.outputs.version }}"
           $work = Join-Path $env:RUNNER_TEMP "muselink-win-$version"
           $portableDir = Join-Path $work "MuseLink-$version-windows-x64-portable"
           $outDir = Join-Path $work "out"
+          $signedDir = Join-Path $work "signed"
           $null = New-Item -ItemType Directory -Force -Path $outDir
           $installer = Join-Path $outDir "MuseLink-$version-windows-x64-setup.exe"
           $sig = "$installer.sig"
@@ -113,18 +139,147 @@ jobs:
             -NsisDestination $installer `
             -SignatureDestination $sig
           Compress-Archive -Path "$portableDir\*" -DestinationPath $zip -Force
-          "out_dir=$outDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $unsignedHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+          @(
+            "out_dir=$outDir"
+            "installer_path=$installer"
+            "signed_dir=$signedDir"
+            "unsigned_sha256=$unsignedHash"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
         id: win_pack
 
+      - name: Verify SignPath release signing configuration
+        if: vars.SIGNPATH_SIGNING_POLICY != ''
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_ARTIFACT_CONFIG_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
+          SIGNPATH_SIGNING_POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+        run: |
+          $required = @(
+            'SIGNPATH_API_TOKEN',
+            'SIGNPATH_ORGANIZATION_ID',
+            'SIGNPATH_PROJECT_SLUG',
+            'SIGNPATH_ARTIFACT_CONFIG_SLUG',
+            'SIGNPATH_SIGNING_POLICY'
+          )
+          $missing = @($required | Where-Object { [string]::IsNullOrWhiteSpace((Get-Item "Env:$_" -ErrorAction SilentlyContinue).Value) })
+          if ($missing.Count -gt 0) {
+            throw "SignPath signing is enabled (SIGNPATH_SIGNING_POLICY is set), but required settings are missing: $($missing -join ', ')"
+          }
+          if ($env:SIGNPATH_SIGNING_POLICY.Trim() -eq 'test-signing') {
+            throw "Refusing to ship a test-signed installer in release.yml. Use .github/workflows/signpath-test.yml for test-signing, or set SIGNPATH_SIGNING_POLICY to release-signing once the production certificate is approved."
+          }
+
+      - name: Upload unsigned Windows installer for SignPath
+        if: vars.SIGNPATH_SIGNING_POLICY != ''
+        id: upload_unsigned_installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer-unsigned
+          path: ${{ steps.win_pack.outputs.installer_path }}
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Submit SignPath signing request
+        if: vars.SIGNPATH_SIGNING_POLICY != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
+          github-artifact-id: ${{ steps.upload_unsigned_installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ${{ steps.win_pack.outputs.signed_dir }}
+
+      - name: Verify signed installer and re-sign Tauri updater signature
+        if: vars.SIGNPATH_SIGNING_POLICY != ''
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ needs.source.outputs.version }}"
+          $expectedName = "MuseLink-$version-windows-x64-setup.exe"
+          $signedDir = "${{ steps.win_pack.outputs.signed_dir }}"
+          $finalInstaller = "${{ steps.win_pack.outputs.installer_path }}"
+          $finalSig = "$finalInstaller.sig"
+          $unsignedHash = "${{ steps.win_pack.outputs.unsigned_sha256 }}"
+
+          if (-not (Test-Path -LiteralPath $signedDir -PathType Container)) {
+            throw "SignPath output directory does not exist: $signedDir"
+          }
+
+          $candidates = @(Get-ChildItem -LiteralPath $signedDir -Recurse -File -Filter $expectedName)
+          if ($candidates.Count -eq 0) {
+            $zips = @(Get-ChildItem -LiteralPath $signedDir -Recurse -File -Filter '*.zip')
+            $extractDir = Join-Path $signedDir "_extracted"
+            foreach ($archive in $zips) {
+              $target = Join-Path $extractDir $archive.BaseName
+              Expand-Archive -LiteralPath $archive.FullName -DestinationPath $target -Force
+            }
+            if (Test-Path -LiteralPath $extractDir) {
+              $candidates = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter $expectedName)
+            }
+          }
+          if ($candidates.Count -ne 1) {
+            $found = (Get-ChildItem -LiteralPath $signedDir -Recurse -File | ForEach-Object { $_.FullName }) -join "`n"
+            throw "Expected exactly 1 signed installer named '$expectedName' in SignPath output, found $($candidates.Count).`nFiles:`n$found"
+          }
+
+          $signedInstaller = $candidates[0].FullName
+          $signedHash = (Get-FileHash -LiteralPath $signedInstaller -Algorithm SHA256).Hash
+          if ($signedHash -eq $unsignedHash) {
+            throw "Signed installer SHA256 matches unsigned installer ($signedHash); Authenticode signature was not applied."
+          }
+
+          $authSig = Get-AuthenticodeSignature -FilePath $signedInstaller
+          Write-Host "Authenticode Status: $($authSig.Status)"
+          if ($null -ne $authSig.SignerCertificate) {
+            Write-Host "Signer Subject: $($authSig.SignerCertificate.Subject)"
+            Write-Host "Signer Thumbprint: $($authSig.SignerCertificate.Thumbprint)"
+          }
+          if ($authSig.Status -ne 'Valid' -or $null -eq $authSig.SignerCertificate) {
+            throw "Authenticode signature verification failed: Status=$($authSig.Status), StatusMessage=$($authSig.StatusMessage)"
+          }
+
+          Copy-Item -LiteralPath $signedInstaller -Destination $finalInstaller -Force
+          if (Test-Path -LiteralPath $finalSig) {
+            Remove-Item -LiteralPath $finalSig -Force
+          }
+          pnpm -C muse-connector tauri signer sign --app-version $version $finalInstaller
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to re-sign Tauri updater signature after SignPath Authenticode signing."
+          }
+          if (-not (Test-Path -LiteralPath $finalSig -PathType Leaf) -or (Get-Item -LiteralPath $finalSig).Length -eq 0) {
+            throw "Re-signed Tauri updater signature is missing or empty: $finalSig"
+          }
+          Write-Host "Replaced installer with SignPath-signed binary and regenerated Tauri updater signature."
+
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-assets
           path: ${{ steps.win_pack.outputs.out_dir }}/*
           if-no-files-found: error
 
+      - name: Attest Windows artifacts
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.win_pack.outputs.out_dir }}/*
+
   build-linux:
+    needs: source
     name: Build & sign Linux (x64 AppImage & deb)
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     # 使用 ubuntu-22.04 保障 AppImage 的 glibc 跨发行版兼容性
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -134,20 +289,12 @@ jobs:
       APPIMAGE_EXTRACT_AND_RUN: "1"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Resolve release tag
-        id: meta
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - name: Verify checked-out source
         shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            tag="${{ inputs.tag }}"
-          else
-            tag="${{ github.ref_name }}"
-          fi
-          version="${tag#v}"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+        run: test "$(git rev-parse HEAD)" = "${{ needs.source.outputs.commit }}"
 
       - name: Verify updater signing secret
         shell: bash
@@ -163,18 +310,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config file patchelf \
+            build-essential pkg-config file patchelf zsync \
             libwebkit2gtk-4.1-dev libgtk-3-dev \
             libayatana-appindicator3-dev librsvg2-dev \
             libsoup-3.0-dev libxdo-dev libssl-dev
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11.7.0
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: pnpm
@@ -198,14 +345,19 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATE_INFORMATION: "gh-releases-zsync|Aenvo|MuseLink|latest|MuseLink-*-x86_64.AppImage.zsync"
         run: pnpm -C muse-connector tauri build --bundles appimage,deb --ci
 
       - name: Stage Linux release assets
         id: linux_pack
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPIMAGE_UPDATE_INFO: "gh-releases-zsync|Aenvo|MuseLink|latest|MuseLink-*-x86_64.AppImage.zsync"
         run: |
           set -euo pipefail
-          version="${{ steps.meta.outputs.version }}"
+          version="${{ needs.source.outputs.version }}"
           out_dir="${RUNNER_TEMP}/muselink-linux-${version}"
           mkdir -p "$out_dir"
           appimage=$(find muse-connector/src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n 1)
@@ -218,21 +370,89 @@ jobs:
             echo "Missing Linux .deb package." >&2
             exit 1
           fi
-          cp "$appimage" "${out_dir}/MuseLink-${version}-linux-x64.AppImage"
-          cp "${appimage}.sig" "${out_dir}/MuseLink-${version}-linux-x64.AppImage.sig"
+          final_appimage="${out_dir}/MuseLink-${version}-x86_64.AppImage"
+          final_sig="${final_appimage}.sig"
+          final_zsync="${final_appimage}.zsync"
+          cp "$appimage" "$final_appimage"
+          cp "${appimage}.sig" "$final_sig"
+
+          # Ensure AppImageUpdate .upd_info is embedded in-place without touching the trailing SquashFS image.
+          patched=$(python3 - "$final_appimage" "$APPIMAGE_UPDATE_INFO" <<'PY'
+          import struct, sys
+
+          path, info = sys.argv[1], sys.argv[2]
+          payload = info.encode("utf-8") + b"\x00"
+          with open(path, "r+b") as f:
+              hdr = f.read(64)
+              if hdr[:4] != b"\x7fELF" or hdr[4] != 2 or hdr[5] != 1:
+                  raise SystemExit("Unsupported ELF format for AppImage")
+              e_shoff = struct.unpack_from("<Q", hdr, 40)[0]
+              e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", hdr, 58)
+              f.seek(e_shoff)
+              sections = [struct.unpack("<IIQQQQIIQQ", f.read(e_shentsize)) for _ in range(e_shnum)]
+              shstr_off, shstr_size = sections[e_shstrndx][4], sections[e_shstrndx][5]
+              f.seek(shstr_off)
+              shstrtab = f.read(shstr_size)
+              target = None
+              for sec in sections:
+                  name_off = sec[0]
+                  end = shstrtab.find(b"\x00", name_off)
+                  if shstrtab[name_off:end] == b".upd_info":
+                      target = (sec[4], sec[5])
+                      break
+              if target is None:
+                  raise SystemExit("Missing .upd_info section in AppImage runtime")
+              off, size = target
+              if len(payload) > size:
+                  raise SystemExit(f"Update info ({len(payload)} bytes) exceeds .upd_info section ({size} bytes)")
+              f.seek(off)
+              current = f.read(size).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+              if current == info:
+                  print("0")
+              else:
+                  f.seek(off)
+                  f.write(payload + b"\x00" * (size - len(payload)))
+                  print("1")
+          PY
+          )
+
+          readelf -p .upd_info "$final_appimage" | grep -F "$APPIMAGE_UPDATE_INFO"
+          if [ "$patched" = "1" ]; then
+            echo "Embedded .upd_info in-place; re-signing AppImage for Tauri updater..."
+            rm -f "$final_sig"
+            pnpm -C muse-connector tauri signer sign "$final_appimage"
+          fi
+          if [ ! -s "$final_sig" ]; then
+            echo "Missing or empty AppImage .sig after embedding update info." >&2
+            exit 1
+          fi
+
+          (cd "$out_dir" && zsyncmake -u "MuseLink-${version}-x86_64.AppImage" -o "$final_zsync" "MuseLink-${version}-x86_64.AppImage")
+          grep -F "Filename: MuseLink-${version}-x86_64.AppImage" "$final_zsync"
+
           cp "$deb" "${out_dir}/MuseLink-${version}-linux-x64.deb"
           echo "out_dir=${out_dir}" >> "$GITHUB_OUTPUT"
           ls -lh "$out_dir"
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-assets
           path: ${{ steps.linux_pack.outputs.out_dir }}/*
           if-no-files-found: error
 
+      - name: Attest Linux artifacts
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.linux_pack.outputs.out_dir }}/*
+
   build-macos:
+    needs: source
     name: Build macOS (Universal dmg & app.zip)
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: macos-latest
     timeout-minutes: 45
     env:
@@ -240,31 +460,23 @@ jobs:
       RUST_BACKTRACE: "1"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Resolve release tag
-        id: meta
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - name: Verify checked-out source
         shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            tag="${{ inputs.tag }}"
-          else
-            tag="${{ github.ref_name }}"
-          fi
-          version="${tag#v}"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+        run: test "$(git rev-parse HEAD)" = "${{ needs.source.outputs.commit }}"
 
       - name: Add Apple Silicon and Intel Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 11.7.0
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: pnpm
@@ -292,7 +504,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="${{ steps.meta.outputs.version }}"
+          version="${{ needs.source.outputs.version }}"
           out_dir="${RUNNER_TEMP}/muselink-macos-${version}"
           dmg_stage="${RUNNER_TEMP}/muselink-macos-dmg-stage-${version}"
           rm -rf "$out_dir" "$dmg_stage"
@@ -312,35 +524,47 @@ jobs:
           ls -lh "$out_dir"
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-assets
           path: ${{ steps.macos_pack.outputs.out_dir }}/*
           if-no-files-found: error
 
+      - name: Attest macOS artifacts
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.macos_pack.outputs.out_dir }}/*
+
   publish-draft:
     name: Assemble manifest & create draft Release
-    needs: [build-windows, build-linux, build-macos]
+    needs: [source, build-windows, build-linux, build-macos]
+    permissions:
+      contents: write
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+      - name: Verify checked-out source
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "${{ needs.source.outputs.commit }}"
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: windows-assets
           path: ${{ runner.temp }}/release-inputs/win
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-assets
           path: ${{ runner.temp }}/release-inputs/linux
 
       - name: Download macOS artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-assets
           path: ${{ runner.temp }}/release-inputs/macos
@@ -348,8 +572,8 @@ jobs:
       - name: Generate updater manifest and SHA256SUMS
         shell: pwsh
         run: |
-          $tag = "${{ needs.build-windows.outputs.tag }}"
-          $version = "${{ needs.build-windows.outputs.version }}"
+          $tag = "${{ needs.source.outputs.tag }}"
+          $version = "${{ needs.source.outputs.version }}"
           $winDir = Join-Path $env:RUNNER_TEMP "release-inputs/win"
           $linuxDir = Join-Path $env:RUNNER_TEMP "release-inputs/linux"
           $macosDir = Join-Path $env:RUNNER_TEMP "release-inputs/macos"
@@ -359,8 +583,9 @@ jobs:
             -InstallerPath (Join-Path $winDir "MuseLink-$version-windows-x64-setup.exe") `
             -SignaturePath (Join-Path $winDir "MuseLink-$version-windows-x64-setup.exe.sig") `
             -PortableZipPath (Join-Path $winDir "MuseLink-$version-windows-x64-portable.zip") `
-            -LinuxAppImagePath (Join-Path $linuxDir "MuseLink-$version-linux-x64.AppImage") `
-            -LinuxSignaturePath (Join-Path $linuxDir "MuseLink-$version-linux-x64.AppImage.sig") `
+            -LinuxAppImagePath (Join-Path $linuxDir "MuseLink-$version-x86_64.AppImage") `
+            -LinuxSignaturePath (Join-Path $linuxDir "MuseLink-$version-x86_64.AppImage.sig") `
+            -LinuxZsyncPath (Join-Path $linuxDir "MuseLink-$version-x86_64.AppImage.zsync") `
             -LinuxDebPath (Join-Path $linuxDir "MuseLink-$version-linux-x64.deb") `
             -MacosDmgPath (Join-Path $macosDir "MuseLink-$version-macos-universal.dmg") `
             -MacosZipPath (Join-Path $macosDir "MuseLink-$version-macos-universal.app.zip") `
@@ -373,13 +598,33 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          MUSELINK_RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
         run: |
-          $tag = "${{ needs.build-windows.outputs.tag }}"
-          $version = "${{ needs.build-windows.outputs.version }}"
+          $tag = "${{ needs.source.outputs.tag }}"
+          $version = "${{ needs.source.outputs.version }}"
           $assetsDir = Join-Path $env:RUNNER_TEMP "release-final-$version"
+          function Assert-RemoteTag {
+            git fetch --quiet --no-tags origin "refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0 -or (git rev-parse --verify 'FETCH_HEAD^{commit}') -cne "${{ needs.source.outputs.commit }}") {
+              throw "Remote tag $tag no longer matches this build."
+            }
+          }
+          Assert-RemoteTag
+          $releaseNotesPath = Join-Path $env:RUNNER_TEMP "release-notes-$version.md"
+          & ./muse-connector/scripts/generate-release-notes.ps1 `
+            -Tag $tag `
+            -OutputPath $releaseNotesPath `
+            -Repository "${{ github.repository }}" `
+            -FetchGitHubNotes
           $assets = Get-ChildItem -LiteralPath $assetsDir -File | ForEach-Object { $_.FullName }
-          gh release create $tag --draft --title "MuseLink $tag" --generate-notes @assets
+          # Older release-note generators linked to main. Pin those links for historical tags too.
+          $repoUrl = "https://github.com/$env:GITHUB_REPOSITORY"
+          $pinned = "$repoUrl/blob/${{ needs.source.outputs.commit }}"
+          $body = [IO.File]::ReadAllText($releaseNotesPath).Replace("$repoUrl/blob/main/", "$pinned/").Replace("$repoUrl#使用指南", "$pinned/README.md#使用指南")
+          [IO.File]::WriteAllText($releaseNotesPath, $body)
+          Assert-RemoteTag
+          gh release create $tag --verify-tag --draft --title "MuseLink $tag" --notes-file $releaseNotesPath @assets
           if ($LASTEXITCODE -ne 0) {
             throw "gh release create failed with exit code $LASTEXITCODE."
           }
-          Write-Host "Draft release $tag created with Windows + Linux + macOS assets. Review and Publish when ready."
+          Write-Host "Draft release $tag created with multilingual release notes and Windows + Linux + macOS assets. Review and publish when ready."

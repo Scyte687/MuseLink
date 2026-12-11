@@ -28,8 +28,8 @@ export function saveSetupVerification(key: string, value: SetupVerification | nu
 }
 
 export function providerToolAvailable(snapshot: Snapshot) {
-  return snapshot.desktop.provider.kind === "tailscale"
-    ? snapshot.dependencies.tailscale : snapshot.dependencies.cloudflared;
+  return snapshot.desktop.provider.kind === "cloudflare_named"
+    ? snapshot.dependencies.cloudflared : snapshot.dependencies.tailscale;
 }
 
 export function publicAddress(snapshot: Snapshot) {
@@ -47,4 +47,20 @@ export function publicAddress(snapshot: Snapshot) {
 
 export function setupRootTarget(alias: string) {
   return `setup-root-${encodeURIComponent(alias)}`;
+}
+
+const TAILSCALE_AUTH_URL_RE = /https:\/\/login\.tailscale\.com\/f\/[A-Za-z0-9\-_.~:/?#[\]@!$&'()*+,;=%]+/;
+
+export function extractTailscaleAuthUrl(text?: string | null): string | null {
+  if (!text) return null;
+  const match = TAILSCALE_AUTH_URL_RE.exec(text);
+  if (!match) return null;
+  const cleaned = match[0].replace(/[.,)\];!']+$/, "");
+  if (cleaned.includes("..") || cleaned.includes("\\")) return null;
+  return cleaned.length > "https://login.tailscale.com/f/".length && cleaned.length <= 256 ? cleaned : null;
+}
+
+export function needsTailscaleAclHelp(text?: string | null): boolean {
+  if (!text) return false;
+  return text.includes("Access controls") || text.includes("funnel --bg");
 }
